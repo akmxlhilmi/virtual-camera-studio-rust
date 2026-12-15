@@ -2975,6 +2975,13 @@ dependencies = [
 ]
 
 [[package]]
+name = "shared-memory"
+version = "0.1.0"
+dependencies = [
+ "windows",
+]
+
+[[package]]
 name = "shlex"
 version = "2.0.1"
 source = "registry+https://github.com/rust-lang/crates.io-index"
@@ -3569,8 +3576,18 @@ version = "0.1.0"
 dependencies = [
  "crossbeam-channel",
  "serde",
+ "shared-memory",
  "tracing",
  "windows",
+]
+
+[[package]]
+name = "virtual-camera"
+version = "0.1.0"
+dependencies = [
+ "shared-memory",
+ "windows",
+ "windows-core",
 ]
 
 [[package]]

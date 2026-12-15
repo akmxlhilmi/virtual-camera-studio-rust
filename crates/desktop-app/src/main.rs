@@ -7,7 +7,7 @@ use eframe::egui::{self, Color32, ColorImage, TextureHandle, TextureOptions};
 use hotkeys::{Binding, Hotkeys};
 use settings::Profile;
 use std::{path::PathBuf, time::Duration};
-use video_engine::{ActivationMode, EndMode, Engine, EngineCommand, OUT_FPS, OUT_H, OUT_W, VideoScene};
+use video_engine::{ActivationMode, CameraState, EndMode, Engine, EngineCommand, OUT_FPS, OUT_H, OUT_W, VideoScene};
 
 fn main() -> eframe::Result {
     tracing_subscriber::fmt::init();
@@ -78,6 +78,7 @@ impl App {
             ("Previous scene", &p.hotkeys.previous, EngineCommand::PreviousScene),
             ("Pause/resume", &p.hotkeys.pause, EngineCommand::TogglePause),
             ("Restart", &p.hotkeys.restart, EngineCommand::Restart),
+            ("Start/stop camera", &p.hotkeys.camera, EngineCommand::ToggleCamera),
         ] {
             b.push(Binding { label: label.into(), keys: keys.clone(), cmd });
         }
@@ -200,6 +201,25 @@ impl eframe::App for App {
                     ui.colored_label(Color32::LIGHT_RED, e);
                 }
 
+                ui.horizontal(|ui| {
+                    let (text, colour) = match &status.camera {
+                        CameraState::On if status.camera_in_use => ("Camera: ACTIVE (in use)".to_string(), Color32::LIGHT_GREEN),
+                        CameraState::On => ("Camera: ACTIVE (waiting for an app to open it)".to_string(), Color32::LIGHT_GREEN),
+                        CameraState::Starting => ("Camera: starting...".to_string(), Color32::YELLOW),
+                        CameraState::Off => ("Camera: OFF".to_string(), Color32::GRAY),
+                        CameraState::Error(e) => (format!("Camera: {e}"), Color32::LIGHT_RED),
+                    };
+                    let running = matches!(status.camera, CameraState::On | CameraState::Starting);
+                    if ui.add_enabled(!running, egui::Button::new("Start Camera")).clicked() {
+                        self.engine.send(EngineCommand::StartCamera);
+                    }
+                    if ui.add_enabled(running, egui::Button::new("Stop Camera")).clicked() {
+                        self.engine.send(EngineCommand::StopCamera);
+                    }
+                    ui.label(format!("'{}'", video_engine::CAMERA_NAME));
+                    ui.colored_label(colour, text);
+                });
+
                 ui.separator();
                 ui.horizontal(|ui| {
                     ui.heading("Video scenes");
@@ -300,6 +320,7 @@ impl eframe::App for App {
                         ("Previous scene", &mut keys.previous),
                         ("Pause / resume", &mut keys.pause),
                         ("Restart video", &mut keys.restart),
+                        ("Start / stop camera", &mut keys.camera),
                     ] {
                         ui.label(label);
                         // Grid cells ignore desired_width; size explicitly.

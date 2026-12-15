@@ -14,6 +14,7 @@ pub struct GlobalKeys {
     pub previous: String,
     pub pause: String,
     pub restart: String,
+    pub camera: String,
 }
 
 impl Default for GlobalKeys {
@@ -23,6 +24,7 @@ impl Default for GlobalKeys {
             previous: "Ctrl+Alt+ArrowLeft".into(),
             pause: "Ctrl+Alt+P".into(),
             restart: "Ctrl+Alt+R".into(),
+            camera: "Ctrl+Alt+S".into(),
         }
     }
 }

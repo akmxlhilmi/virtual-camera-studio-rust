@@ -1,19 +1,22 @@
 //! Engine thread: owns scenes + decoder, emits a fixed-size frame at a fixed cadence.
 
 use crate::{
+    camera::{CameraState, VirtualCamera},
     decoder::{self, Decoder, Frame},
     scene::{EndMode, SceneManager, VideoScene},
 };
 use crossbeam_channel::{Receiver, Sender, unbounded};
+use shared_memory::{SharedFrames, rgba_to_nv12};
 use std::{
     sync::{Arc, Mutex},
     thread::JoinHandle,
     time::{Duration, Instant},
 };
 
-pub const OUT_W: u32 = 1280;
-pub const OUT_H: u32 = 720;
-pub const OUT_FPS: u32 = 30;
+// The camera's negotiated format; scene switches never change it.
+pub const OUT_W: u32 = shared_memory::WIDTH;
+pub const OUT_H: u32 = shared_memory::HEIGHT;
+pub const OUT_FPS: u32 = shared_memory::FPS;
 
 #[derive(Clone, Debug)]
 pub enum EngineCommand {
@@ -24,6 +27,9 @@ pub enum EngineCommand {
     TogglePause,
     Restart,
     Seek(Duration),
+    StartCamera,
+    StopCamera,
+    ToggleCamera,
     Shutdown,
 }
 
@@ -38,6 +44,9 @@ pub struct Status {
     pub dropped_frames: u64,
     pub output_fps: f32,
     pub error: Option<String>,
+    pub camera: CameraState,
+    /// The camera source DLL is currently pulling frames (some app has the camera open).
+    pub camera_in_use: bool,
 }
 
 /// Latest composed OUT_W x OUT_H RGBA frame. `seq` changes when the content does.
@@ -141,6 +150,8 @@ impl Player {
                 self.seek(Duration::ZERO);
             }
             EngineCommand::Seek(pos) => self.seek(pos),
+            // Handled by the run loop, which owns the camera.
+            EngineCommand::StartCamera | EngineCommand::StopCamera | EngineCommand::ToggleCamera => {}
             EngineCommand::Shutdown => return false,
         }
         true
@@ -260,14 +271,39 @@ fn run(rx: Receiver<EngineCommand>, frame: Arc<Mutex<OutputFrame>>, status: Arc<
     let (mut tick, mut dropped, mut seq) = (0u64, 0u64, 0u64);
     let mut fps_window = (Instant::now(), 0u32, 0f32);
     let mut out = slate();
+    let mut camera = VirtualCamera::default();
+    let mut shared: Option<SharedFrames> = None;
+    let mut last_open_try: Option<Instant> = None;
+    let mut nv12 = vec![0u8; shared_memory::FRAME_LEN];
+    let mut ticks_due = 1u32; // >1 after a stall, so playback keeps wall-clock pace
 
     loop {
         while let Ok(cmd) = rx.try_recv() {
-            if !p.handle(cmd) {
-                return;
+            match cmd {
+                EngineCommand::StartCamera => camera.start(),
+                EngineCommand::StopCamera => camera.stop(),
+                EngineCommand::ToggleCamera if camera.is_running() => camera.stop(),
+                EngineCommand::ToggleCamera => camera.start(),
+                cmd => {
+                    if !p.handle(cmd) {
+                        return; // camera drops here: stopped and removed
+                    }
+                }
             }
         }
-        p.advance(interval);
+        p.advance(interval * ticks_due);
+        ticks_due = 1;
+
+        // The camera DLL creates the mapping once a consumer opens the camera; look for it.
+        let mut fresh_mapping = false;
+        if shared.is_none() && last_open_try.is_none_or(|t| t.elapsed() > Duration::from_secs(1)) {
+            last_open_try = Some(Instant::now());
+            if let Ok(s) = SharedFrames::open() {
+                tracing::info!("camera frame mapping opened: {}", s.name);
+                shared = Some(s);
+                fresh_mapping = true;
+            }
+        }
 
         if p.dirty {
             p.dirty = false;
@@ -279,6 +315,15 @@ fn run(rx: Receiver<EngineCommand>, frame: Arc<Mutex<OutputFrame>>, status: Arc<
             let mut fr = frame.lock().unwrap();
             fr.seq = seq;
             fr.rgba.copy_from_slice(&out);
+            fresh_mapping = true;
+        }
+        if let Some(s) = &shared {
+            if fresh_mapping {
+                rgba_to_nv12(&out, OUT_W as usize, OUT_H as usize, &mut nv12);
+                s.publish(&nv12);
+            } else {
+                s.heartbeat(); // unchanged picture (paused / held): camera repeats it
+            }
         }
 
         // Deadlines come from the start instant, so rounding never accumulates.
@@ -295,6 +340,7 @@ fn run(rx: Receiver<EngineCommand>, frame: Arc<Mutex<OutputFrame>>, status: Arc<
             let behind = (now - start).as_nanos() / interval.as_nanos();
             if behind as u64 > tick {
                 dropped += behind as u64 - tick;
+                ticks_due += (behind as u64 - tick) as u32;
                 tick = behind as u64;
             }
         }
@@ -308,6 +354,8 @@ fn run(rx: Receiver<EngineCommand>, frame: Arc<Mutex<OutputFrame>>, status: Arc<
             dropped_frames: dropped,
             output_fps: fps_window.2,
             error: p.error.clone(),
+            camera: camera.state(),
+            camera_in_use: shared.as_ref().is_some_and(|s| s.consumer_alive()),
         };
     }
 }
@@ -315,6 +363,27 @@ fn run(rx: Receiver<EngineCommand>, frame: Arc<Mutex<OutputFrame>>, status: Arc<
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn engine_publishes_into_camera_mapping() {
+        // Stand in for the camera DLL: create the mapping the engine looks for.
+        let Ok(consumer) = shared_memory::SharedFrames::create_named("Local\\RustVirtualCameraFrames") else {
+            return; // a real camera session owns it; nothing to test against
+        };
+        let e = Engine::start();
+        let mut buf = vec![0u8; shared_memory::FRAME_LEN];
+        let deadline = Instant::now() + Duration::from_secs(3);
+        let got = loop {
+            match consumer.read(0, &mut buf) {
+                shared_memory::Read::New(_) => break true,
+                _ if Instant::now() > deadline => break false,
+                _ => std::thread::sleep(Duration::from_millis(50)),
+            }
+        };
+        assert!(got, "engine never published a frame");
+        std::thread::sleep(Duration::from_millis(100));
+        assert!(e.status.lock().unwrap().camera_in_use);
+    }
 
     #[test]
     fn letterbox_centres_wide_source() {
@@ -351,7 +420,11 @@ mod tests {
         assert!(e.frame.lock().unwrap().seq > 1, "frames are being published");
 
         e.send(EngineCommand::NextScene);
-        std::thread::sleep(Duration::from_millis(200));
-        assert_eq!(e.status.lock().unwrap().active, Some(2));
+        let deadline = Instant::now() + Duration::from_secs(3);
+        while e.status.lock().unwrap().active != Some(2) && Instant::now() < deadline {
+            std::thread::sleep(Duration::from_millis(20));
+        }
+        let active = e.status.lock().unwrap().active;
+        assert_eq!(active, Some(2));
     }
 }
