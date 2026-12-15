@@ -3,7 +3,7 @@ use std::{
     io,
     path::{Path, PathBuf},
 };
-use video_engine::VideoScene;
+use video_engine::{Transition, VideoScene};
 
 pub const SCHEMA_VERSION: u32 = 1;
 
@@ -36,11 +36,18 @@ pub struct Profile {
     pub default_scene_id: Option<u64>,
     pub scenes: Vec<VideoScene>,
     pub hotkeys: GlobalKeys,
+    pub transition: Transition,
 }
 
 impl Default for Profile {
     fn default() -> Self {
-        Self { schema_version: SCHEMA_VERSION, default_scene_id: None, scenes: vec![], hotkeys: GlobalKeys::default() }
+        Self {
+            schema_version: SCHEMA_VERSION,
+            default_scene_id: None,
+            scenes: vec![],
+            hotkeys: GlobalKeys::default(),
+            transition: Transition::default(),
+        }
     }
 }
 
@@ -93,16 +100,23 @@ mod tests {
     #[test]
     fn roundtrip_and_spec_example_parses() {
         let path = tmp_path("roundtrip");
-        // Shape from the spec's profile.json (camera/transition sections are ignored for now).
+        // Shape from the spec's profile.json (camera section is ignored for now); old profiles
+        // without transform/speed/transition fields must still load.
         let spec = r#"{"schema_version":1,"default_scene_id":1,"camera":{"fps":30},
+            "transition":{"type":"crossfade","duration_ms":200},
             "scenes":[{"id":1,"name":"Intro","path":"C:/Videos/intro.mp4","hotkey":"F1","activation":"restart","end_mode":"loop"},
-                      {"id":2,"name":"Two","path":"C:/v2.mp4","activation":"resume","end_mode":"hold_last_frame"}]}"#;
+                      {"id":2,"name":"Two","path":"C:/v2.mp4","activation":"continuous","end_mode":"return_to_default",
+                       "speed":2.0,"transform":{"mirror":true,"rotate":90,"fit":"fill"}}]}"#;
         std::fs::create_dir_all(path.parent().unwrap()).unwrap();
         std::fs::write(&path, spec).unwrap();
         let (p, warn) = load(&path);
         assert!(warn.is_none());
         assert_eq!(p.scenes.len(), 2);
-        assert_eq!(p.scenes[1].end_mode, video_engine::EndMode::HoldLastFrame);
+        assert_eq!(p.scenes[1].end_mode, video_engine::EndMode::ReturnToDefault);
+        assert_eq!(p.scenes[1].activation, video_engine::ActivationMode::Continuous);
+        assert!(p.scenes[1].transform.mirror && p.scenes[1].transform.fit == video_engine::Fit::Fill);
+        assert_eq!((p.scenes[0].speed, p.scenes[1].speed), (1.0, 2.0));
+        assert_eq!(p.transition.kind, video_engine::TransitionKind::Crossfade);
 
         save(&path, &p).unwrap();
         let (p2, _) = load(&path);

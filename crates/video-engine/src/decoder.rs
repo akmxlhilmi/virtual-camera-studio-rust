@@ -38,6 +38,10 @@ pub struct Decoder {
     pub duration: Duration,
 }
 
+// The source reader is created in the MTA (init_thread) and is free-threaded; the loader
+// prepares a Decoder and hands it to the engine thread, which then uses it exclusively.
+unsafe impl Send for Decoder {}
+
 impl Decoder {
     pub fn open(path: &Path) -> Result<Self> {
         unsafe {

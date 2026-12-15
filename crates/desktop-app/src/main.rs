@@ -7,7 +7,9 @@ use eframe::egui::{self, Color32, ColorImage, TextureHandle, TextureOptions};
 use hotkeys::{Binding, Hotkeys};
 use settings::Profile;
 use std::{path::PathBuf, time::Duration};
-use video_engine::{ActivationMode, CameraState, EndMode, Engine, EngineCommand, OUT_FPS, OUT_H, OUT_W, VideoScene};
+use video_engine::{
+    ActivationMode, CameraState, EndMode, Engine, EngineCommand, Fit, OUT_FPS, OUT_H, OUT_W, TransitionKind, VideoScene, lock,
+};
 
 fn main() -> eframe::Result {
     tracing_subscriber::fmt::init();
@@ -43,11 +45,7 @@ impl App {
         cc.egui_ctx.set_theme(egui::Theme::Dark);
         let path = settings::default_path();
         let (profile, mut warning) = settings::load(&path);
-        let engine = Engine::start();
-        engine.send(EngineCommand::SetScenes(profile.scenes.clone()));
-        if let Some(id) = profile.default_scene_id {
-            engine.send(EngineCommand::SwitchScene(id));
-        }
+        let engine = start_engine(&profile);
         let hotkeys = Hotkeys::new(engine.sender())
             .map_err(|e| warning = Some(format!("Global hotkeys unavailable: {e}")))
             .ok();
@@ -64,6 +62,17 @@ impl App {
             hotkeys_dirty: true,
             seek_drag: None,
         }
+    }
+
+    /// After an engine crash: fresh engine, hotkeys re-pointed at it.
+    fn restart_engine(&mut self) {
+        self.hotkeys = None; // unregister before the new set claims the same keys
+        self.engine = start_engine(&self.profile);
+        self.hotkeys = Hotkeys::new(self.engine.sender())
+            .map_err(|e| self.warning = Some(format!("Global hotkeys unavailable: {e}")))
+            .ok();
+        self.hotkeys_dirty = true;
+        self.last_seq = u64::MAX;
     }
 
     fn bindings(&self) -> Vec<Binding> {
@@ -99,15 +108,7 @@ impl App {
                 .find(|k| !self.profile.scenes.iter().any(|s| &s.hotkey == k))
                 .unwrap_or_default();
             let name = path.file_stem().map_or("Video".into(), |s| s.to_string_lossy().into_owned());
-            self.profile.scenes.push(VideoScene {
-                id,
-                name,
-                path,
-                hotkey,
-                activation: ActivationMode::Restart,
-                end_mode: EndMode::Loop,
-                position: Duration::ZERO,
-            });
+            self.profile.scenes.push(VideoScene { hotkey, ..VideoScene::new(id, name, path) });
             self.profile.default_scene_id.get_or_insert(id);
         }
         self.scenes_dirty = true;
@@ -117,7 +118,8 @@ impl App {
     fn sync(&mut self) {
         if self.scenes_dirty {
             self.scenes_dirty = false;
-            self.engine.send(EngineCommand::SetScenes(self.profile.scenes.clone()));
+            self.engine.send(EngineCommand::SetScenes(self.profile.scenes.clone(), self.profile.default_scene_id));
+            self.engine.send(EngineCommand::SetTransition(self.profile.transition));
             if let Err(e) = settings::save(&self.path, &self.profile) {
                 self.warning = Some(format!("Could not save profile: {e}"));
             }
@@ -132,7 +134,7 @@ impl App {
     }
 
     fn update_texture(&mut self, ctx: &egui::Context) {
-        let frame = self.engine.frame.lock().unwrap();
+        let frame = lock(&self.engine.frame);
         if self.texture.is_some() && frame.seq == self.last_seq {
             return;
         }
@@ -143,6 +145,48 @@ impl App {
             None => self.texture = Some(ctx.load_texture("preview", img, TextureOptions::LINEAR)),
         }
     }
+}
+
+fn start_engine(profile: &Profile) -> Engine {
+    let engine = Engine::start();
+    engine.send(EngineCommand::SetScenes(profile.scenes.clone(), profile.default_scene_id));
+    engine.send(EngineCommand::SetTransition(profile.transition));
+    if let Some(id) = profile.default_scene_id {
+        engine.send(EngineCommand::SwitchScene(id));
+    }
+    engine
+}
+
+/// Per-scene picture and speed controls. Returns true if anything changed.
+fn scene_picture_ui(ui: &mut egui::Ui, s: &mut VideoScene) -> bool {
+    let before = (s.transform, s.speed);
+    let t = &mut s.transform;
+    ui.horizontal(|ui| {
+        ui.checkbox(&mut t.mirror, "Mirror");
+        egui::ComboBox::from_id_salt(("rot", s.id)).selected_text(format!("Rotate {}°", t.rotate)).show_ui(ui, |ui| {
+            for r in [0, 90, 180, 270] {
+                ui.selectable_value(&mut t.rotate, r, format!("{r}°"));
+            }
+        });
+    });
+    ui.horizontal(|ui| {
+        egui::ComboBox::from_id_salt(("fit", s.id)).selected_text(format!("Fit: {:?}", t.fit)).show_ui(ui, |ui| {
+            ui.selectable_value(&mut t.fit, Fit::Letterbox, "Letterbox");
+            ui.selectable_value(&mut t.fit, Fit::Fill, "Fill (crop overflow)");
+            ui.selectable_value(&mut t.fit, Fit::Stretch, "Stretch");
+        });
+        ui.add(egui::DragValue::new(&mut s.speed).range(0.25..=4.0).speed(0.01).suffix("x"));
+    });
+    ui.horizontal(|ui| {
+        ui.label("Crop %");
+        for (v, side) in t.crop.iter_mut().zip(["L", "T", "R", "B"]) {
+            let mut pct = *v * 100.0;
+            if ui.add(egui::DragValue::new(&mut pct).range(0.0..=45.0).speed(0.2).prefix(side)).changed() {
+                *v = pct / 100.0;
+            }
+        }
+    });
+    before != (s.transform, s.speed)
 }
 
 fn mmss(d: Duration) -> String {
@@ -156,7 +200,7 @@ impl eframe::App for App {
         let ctx = ui.ctx().clone();
         self.update_texture(&ctx);
         ctx.request_repaint_after(Duration::from_millis(15));
-        let status = self.engine.status.lock().unwrap().clone();
+        let status = lock(&self.engine.status).clone();
 
         egui::CentralPanel::default().show(ui, |ui| {
             egui::ScrollArea::vertical().show(ui, |ui| {
@@ -197,9 +241,31 @@ impl eframe::App for App {
                     status.dropped_frames,
                     mmss(Duration::from_secs(status.ticks / OUT_FPS as u64)),
                 ));
-                if let Some(e) = &status.error {
-                    ui.colored_label(Color32::LIGHT_RED, e);
+                if let Some(id) = status.loading {
+                    let name = self.profile.scenes.iter().find(|s| s.id == id).map_or("", |s| &s.name);
+                    ui.label(format!("Loading '{name}'..."));
                 }
+                if let Some(e) = &status.error {
+                    ui.horizontal(|ui| {
+                        ui.colored_label(Color32::LIGHT_RED, e);
+                        if status.crashed && ui.button("Restart engine").clicked() {
+                            self.restart_engine();
+                        }
+                    });
+                }
+                ui.horizontal(|ui| {
+                    let tr = &mut self.profile.transition;
+                    let before = *tr;
+                    ui.label("Scene transition");
+                    ui.selectable_value(&mut tr.kind, TransitionKind::Instant, "Instant");
+                    ui.selectable_value(&mut tr.kind, TransitionKind::Crossfade, "Crossfade");
+                    if tr.kind == TransitionKind::Crossfade {
+                        ui.add(egui::Slider::new(&mut tr.duration_ms, 100..=1000).suffix(" ms"));
+                    }
+                    if *tr != before {
+                        self.scenes_dirty = true;
+                    }
+                });
 
                 ui.horizontal(|ui| {
                     let (text, colour) = match &status.camera {
@@ -262,16 +328,24 @@ impl eframe::App for App {
                                     .show_ui(ui, |ui| {
                                         ui.selectable_value(&mut s.activation, ActivationMode::Restart, "Restart");
                                         ui.selectable_value(&mut s.activation, ActivationMode::Resume, "Resume");
+                                        ui.selectable_value(&mut s.activation, ActivationMode::Continuous, "Continuous (keeps running)");
                                     });
                                 egui::ComboBox::from_id_salt(("end", s.id))
                                     .selected_text(format!("At end: {:?}", s.end_mode))
                                     .show_ui(ui, |ui| {
                                         ui.selectable_value(&mut s.end_mode, EndMode::Loop, "Loop");
                                         ui.selectable_value(&mut s.end_mode, EndMode::HoldLastFrame, "Hold last frame");
+                                        ui.selectable_value(&mut s.end_mode, EndMode::ReturnToDefault, "Return to default");
+                                        ui.selectable_value(&mut s.end_mode, EndMode::NextScene, "Play next scene");
                                     });
                                 if before != (s.activation, s.end_mode) {
                                     self.scenes_dirty = true;
                                 }
+                                ui.collapsing(egui::RichText::new("Picture & speed").small(), |ui| {
+                                    if scene_picture_ui(ui, s) {
+                                        self.scenes_dirty = true;
+                                    }
+                                });
                                 ui.horizontal(|ui| {
                                     if ui.button(if active { "ACTIVE" } else { "Activate" }).clicked() {
                                         act = Some(Act::Activate(s.id));

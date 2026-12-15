@@ -1,14 +1,19 @@
 //! Engine thread: owns scenes + decoder, emits a fixed-size frame at a fixed cadence.
+//! Files are opened on the loader thread, so switching never stalls the output.
 
 use crate::{
     camera::{CameraState, VirtualCamera},
+    compose::{blend, compose, slate},
     decoder::{self, Decoder, Frame},
-    scene::{EndMode, SceneManager, VideoScene},
+    loader::{Loaded, Loader, Prepared, Purpose, Request},
+    scene::{EndMode, SceneManager, StartSpec, Transition, TransitionKind, VideoScene},
 };
 use crossbeam_channel::{Receiver, Sender, unbounded};
 use shared_memory::{SharedFrames, rgba_to_nv12};
 use std::{
-    sync::{Arc, Mutex},
+    panic::{AssertUnwindSafe, catch_unwind},
+    path::PathBuf,
+    sync::{Arc, Mutex, MutexGuard},
     thread::JoinHandle,
     time::{Duration, Instant},
 };
@@ -18,9 +23,18 @@ pub const OUT_W: u32 = shared_memory::WIDTH;
 pub const OUT_H: u32 = shared_memory::HEIGHT;
 pub const OUT_FPS: u32 = shared_memory::FPS;
 
+/// How long a switch may wait for its file before giving up and staying on the old scene.
+const LOAD_TIMEOUT: Duration = Duration::from_secs(3);
+/// Preloaded decoders kept ready for instant switches.
+const CACHE_SIZE: usize = 3;
+/// A cached decoder is used if the wanted start is at most this far past where it was prepared.
+const CACHE_SLACK: Duration = Duration::from_secs(1);
+
 #[derive(Clone, Debug)]
 pub enum EngineCommand {
-    SetScenes(Vec<VideoScene>),
+    /// Scene list and the default scene (target of `EndMode::ReturnToDefault`).
+    SetScenes(Vec<VideoScene>, Option<u64>),
+    SetTransition(Transition),
     SwitchScene(u64),
     NextScene,
     PreviousScene,
@@ -36,6 +50,8 @@ pub enum EngineCommand {
 #[derive(Clone, Debug, Default)]
 pub struct Status {
     pub active: Option<u64>,
+    /// Scene whose file is being opened for a switch.
+    pub loading: Option<u64>,
     pub position: Duration,
     pub duration: Duration,
     pub paused: bool,
@@ -44,6 +60,8 @@ pub struct Status {
     pub dropped_frames: u64,
     pub output_fps: f32,
     pub error: Option<String>,
+    /// The engine thread panicked; create a new Engine to recover.
+    pub crashed: bool,
     pub camera: CameraState,
     /// The camera source DLL is currently pulling frames (some app has the camera open).
     pub camera_in_use: bool,
@@ -62,15 +80,27 @@ pub struct Engine {
     thread: Option<JoinHandle<()>>,
 }
 
+/// Lock that survives a panic on the other side (the engine reports crashes through it).
+pub fn lock<T>(m: &Mutex<T>) -> MutexGuard<'_, T> {
+    m.lock().unwrap_or_else(|e| e.into_inner())
+}
+
 impl Engine {
     pub fn start() -> Self {
         let (tx, rx) = unbounded();
-        let frame = Arc::new(Mutex::new(OutputFrame { seq: 0, rgba: slate() }));
+        let frame = Arc::new(Mutex::new(OutputFrame { seq: 0, rgba: slate(OUT_W, OUT_H) }));
         let status = Arc::new(Mutex::new(Status::default()));
         let (f, s) = (frame.clone(), status.clone());
         let thread = std::thread::Builder::new()
             .name("engine".into())
-            .spawn(move || run(rx, f, s))
+            .spawn(move || {
+                if let Err(p) = catch_unwind(AssertUnwindSafe(|| run(rx, f, s.clone()))) {
+                    let msg = p.downcast_ref::<&str>().map(|s| s.to_string()).or_else(|| p.downcast_ref::<String>().cloned());
+                    let mut st = lock(&s);
+                    st.crashed = true;
+                    st.error = Some(format!("engine crashed: {}", msg.unwrap_or_default()));
+                }
+            })
             .expect("spawn engine thread");
         Self { tx, frame, status, thread: Some(thread) }
     }
@@ -93,54 +123,89 @@ impl Drop for Engine {
     }
 }
 
-fn slate() -> Vec<u8> {
-    [20, 20, 24, 255].repeat((OUT_W * OUT_H) as usize)
+struct Cached {
+    id: u64,
+    path: PathBuf,
+    prepared: Prepared,
 }
 
-/// Aspect-preserving letterbox into a black OUT_W x OUT_H buffer.
-// shortcut: nearest-neighbour CPU scaling, fine for 720p preview; upgrade to MF/D3D scaling in Phase 3.
-pub fn letterbox(src: &Frame, out: &mut [u8], ow: u32, oh: u32) {
-    out.chunks_exact_mut(4).for_each(|p| p.copy_from_slice(&[0, 0, 0, 255]));
-    if src.width == 0 || src.height == 0 {
-        return;
-    }
-    let scale = (ow as f64 / src.width as f64).min(oh as f64 / src.height as f64);
-    let (dw, dh) = ((src.width as f64 * scale).round() as u32, (src.height as f64 * scale).round() as u32);
-    let (dw, dh) = (dw.clamp(1, ow), dh.clamp(1, oh));
-    let (ox, oy) = ((ow - dw) / 2, (oh - dh) / 2);
-    let xmap: Vec<usize> = (0..dw).map(|x| ((x as u64 * src.width as u64 / dw as u64) as usize) * 4).collect();
-    for y in 0..dh {
-        let sy = (y as u64 * src.height as u64 / dh as u64) as usize;
-        let srow = &src.rgba[sy * src.width as usize * 4..];
-        let drow = &mut out[(((oy + y) * ow + ox) * 4) as usize..];
-        for (x, &sx) in xmap.iter().enumerate() {
-            drow[x * 4..x * 4 + 4].copy_from_slice(&srow[sx..sx + 4]);
-        }
-    }
+/// A switch waiting for the loader.
+struct Wanted {
+    id: u64,
+    token: u64,
+    since: Instant,
+    /// Reopening the active scene after a decode error: no transition, no new preloads.
+    recover: bool,
+}
+
+enum Step {
+    Playing,
+    End,
+    Failed(String),
 }
 
 struct Player {
     scenes: SceneManager,
+    loader: Loader,
+    cache: Vec<Cached>,
+    in_flight: Vec<u64>,
+    wanted: Option<Wanted>,
+    next_token: u64,
     decoder: Option<Decoder>,
     current: Option<Frame>,
     pending: Option<Frame>,
     playhead: Duration,
     paused: bool,
     error: Option<String>,
+    /// One reopen per activation, so a broken file cannot loop.
+    recovered: bool,
+    transition: Transition,
+    /// Outgoing picture and when the crossfade started.
+    fade: Option<(Vec<u8>, Instant)>,
+    /// Active scene composed into the output size; `out` is what goes to the camera.
+    scene_out: Vec<u8>,
+    out: Vec<u8>,
     dirty: bool,
 }
 
 impl Player {
+    fn new() -> Self {
+        Self {
+            scenes: SceneManager::default(),
+            loader: Loader::spawn(),
+            cache: Vec::new(),
+            in_flight: Vec::new(),
+            wanted: None,
+            next_token: 1,
+            decoder: None,
+            current: None,
+            pending: None,
+            playhead: Duration::ZERO,
+            paused: false,
+            error: None,
+            recovered: false,
+            transition: Transition::default(),
+            fade: None,
+            scene_out: slate(OUT_W, OUT_H),
+            out: slate(OUT_W, OUT_H),
+            dirty: false,
+        }
+    }
+
     /// Returns false on shutdown.
     fn handle(&mut self, cmd: EngineCommand) -> bool {
         match cmd {
-            EngineCommand::SetScenes(v) => {
-                self.scenes.set_scenes(v);
+            EngineCommand::SetScenes(v, default_id) => {
+                self.scenes.set_scenes(v, default_id);
+                let scenes = &self.scenes;
+                self.cache.retain(|c| scenes.get(c.id).is_some_and(|s| s.path == c.path));
                 if self.scenes.active.is_none() && self.decoder.is_some() {
                     (self.decoder, self.current, self.pending) = (None, None, None);
-                    self.dirty = true;
                 }
+                self.dirty = true; // transform may have changed
+                self.preload();
             }
+            EngineCommand::SetTransition(t) => self.transition = t,
             EngineCommand::SwitchScene(id) => self.activate(id),
             EngineCommand::NextScene => self.step(1),
             EngineCommand::PreviousScene => self.step(-1),
@@ -163,26 +228,112 @@ impl Player {
         }
     }
 
+    fn token(&mut self) -> u64 {
+        self.next_token += 1;
+        self.next_token
+    }
+
+    /// Switch now from the cache, or ask the loader and keep the current picture meanwhile.
     fn activate(&mut self, id: u64) {
         let Some(scene) = self.scenes.get(id).cloned() else { return };
-        let start = self.scenes.start_position(id).unwrap_or_default();
-        // shortcut: opens on the scheduler thread (one-off dropped ticks per switch); preload in Phase 3.
-        match Decoder::open(&scene.path) {
-            Err(e) => {
-                // Keep the previous scene and frame on screen.
-                tracing::warn!("open {:?}: {e}", scene.path);
-                self.error = Some(format!("{}: {}", scene.name, e.message()));
+        let spec = self.scenes.start_spec(id).unwrap_or(StartSpec::ZERO);
+        let now = Instant::now();
+        if let Some(i) = self.cache.iter().position(|c| c.id == id && c.path == scene.path) {
+            let c = self.cache.remove(i);
+            let want = spec.resolve(now, c.prepared.decoder.duration);
+            if want >= c.prepared.start && want - c.prepared.start <= CACHE_SLACK {
+                self.wanted = None;
+                self.install(id, c.prepared, want, false);
+                return;
             }
-            Ok(d) => {
-                if let Some(prev) = self.scenes.active {
-                    self.scenes.set_position(prev, self.playhead);
+        }
+        let token = self.token();
+        self.wanted = Some(Wanted { id, token, since: now, recover: false });
+        self.loader.request(Request { id, path: scene.path, start: spec, purpose: Purpose::Activate, token });
+    }
+
+    fn install(&mut self, id: u64, p: Prepared, playhead: Duration, recover: bool) {
+        let now = Instant::now();
+        if !recover {
+            if let Some(prev) = self.scenes.active {
+                self.scenes.deactivate(prev, self.playhead, now);
+            }
+            if self.transition.kind == TransitionKind::Crossfade && self.current.is_some() {
+                self.fade = Some((self.out.clone(), now));
+            }
+            self.recovered = false;
+        }
+        self.scenes.active = Some(id);
+        self.decoder = Some(p.decoder);
+        self.current = Some(p.first);
+        self.pending = p.pending;
+        self.playhead = playhead.max(p.start);
+        self.paused = false;
+        self.error = None;
+        self.dirty = true;
+        if let Step::Failed(e) = self.catch_up() {
+            self.decode_failed(e);
+        }
+        if !recover {
+            self.preload();
+        }
+    }
+
+    /// Warm the cache with the scenes most likely to come next.
+    fn preload(&mut self) {
+        let mut ids = vec![self.scenes.neighbor(1), self.scenes.neighbor(-1), self.scenes.default_id];
+        ids.dedup();
+        for id in ids.into_iter().flatten() {
+            if Some(id) == self.scenes.active || self.in_flight.contains(&id) || self.cache.iter().any(|c| c.id == id) {
+                continue;
+            }
+            let (Some(s), Some(spec)) = (self.scenes.get(id), self.scenes.start_spec(id)) else { continue };
+            let req = Request { id, path: s.path.clone(), start: spec, purpose: Purpose::Preload, token: 0 };
+            self.in_flight.push(id);
+            self.loader.request(req);
+        }
+    }
+
+    fn loaded(&mut self, msg: Loaded) {
+        if msg.purpose == Purpose::Preload {
+            self.in_flight.retain(|&id| id != msg.id);
+        }
+        let ours = self.wanted.as_ref().is_some_and(|w| w.token == msg.token && msg.purpose != Purpose::Preload);
+        match (msg.result, ours) {
+            (Ok(p), true) => {
+                let recover = self.wanted.take().is_some_and(|w| w.recover);
+                // Continuous scenes kept running while the file opened.
+                let start = p.start;
+                self.install(msg.id, p, start, recover);
+            }
+            (Err(e), true) => {
+                let w = self.wanted.take().unwrap();
+                let name = self.scenes.get(w.id).map_or(String::new(), |s| s.name.clone());
+                tracing::warn!("load {:?}: {e}", msg.path);
+                self.error = Some(format!("{name}: {e}"));
+                if w.recover {
+                    self.paused = true; // hold the last good frame
                 }
-                self.scenes.active = Some(id);
-                self.decoder = Some(d);
-                self.paused = false;
-                self.error = None;
-                self.seek(start);
             }
+            (Ok(p), false) if msg.purpose == Purpose::Preload && Some(msg.id) != self.scenes.active => {
+                if self.scenes.get(msg.id).is_some_and(|s| s.path == msg.path) {
+                    self.cache.retain(|c| c.id != msg.id);
+                    if self.cache.len() >= CACHE_SIZE {
+                        self.cache.remove(0);
+                    }
+                    self.cache.push(Cached { id: msg.id, path: msg.path, prepared: p });
+                }
+            }
+            // Superseded switch, or a preload that failed: the error shows when it is activated.
+            _ => {}
+        }
+    }
+
+    fn check_timeout(&mut self) {
+        if self.wanted.as_ref().is_some_and(|w| w.since.elapsed() > LOAD_TIMEOUT) {
+            let w = self.wanted.take().unwrap();
+            let name = self.scenes.get(w.id).map_or(String::new(), |s| s.name.clone());
+            self.error = Some(format!("{name}: timed out opening the file"));
         }
     }
 
@@ -196,81 +347,128 @@ impl Player {
         self.pending = None;
         // Show something immediately (the keyframe), then decode forward to the target.
         match self.read() {
-            Some(f) => {
+            Ok(Some(f)) => {
                 self.current = Some(f);
                 self.dirty = true;
-                self.catch_up();
+                if let Step::Failed(e) = self.catch_up() {
+                    self.decode_failed(e);
+                }
             }
-            None => self.error = Some("no decodable frames".into()),
+            Ok(None) => self.error = Some("no decodable frames".into()),
+            Err(e) => self.decode_failed(e),
         }
     }
 
-    fn read(&mut self) -> Option<Frame> {
-        let d = self.decoder.as_mut()?;
-        match d.read_frame() {
-            Ok(f) => f,
-            Err(e) => {
-                self.error = Some(format!("decode: {}", e.message()));
-                None
-            }
-        }
+    fn read(&mut self) -> Result<Option<Frame>, String> {
+        let Some(d) = self.decoder.as_mut() else { return Ok(None) };
+        d.read_frame().map_err(|e| e.message().to_string())
     }
 
-    /// Promote decoded frames up to the playhead. Returns false at end of stream.
-    fn catch_up(&mut self) -> bool {
+    /// Promote decoded frames up to the playhead.
+    fn catch_up(&mut self) -> Step {
         loop {
             if self.pending.is_none() {
-                self.pending = self.read();
-                if self.pending.is_none() {
-                    return false;
+                match self.read() {
+                    Ok(Some(f)) => self.pending = Some(f),
+                    Ok(None) => return Step::End,
+                    Err(e) => return Step::Failed(e),
                 }
             }
             if self.pending.as_ref().is_some_and(|f| f.pts <= self.playhead) {
                 self.current = self.pending.take();
                 self.dirty = true;
             } else {
-                return true;
+                return Step::Playing;
             }
         }
+    }
+
+    /// Reopen once at the current position; after that, hold the last frame.
+    fn decode_failed(&mut self, e: String) {
+        tracing::warn!("decode error: {e}");
+        self.error = Some(format!("decode: {e}"));
+        self.paused = true;
+        let Some(id) = self.scenes.active else { return };
+        if self.recovered || self.wanted.is_some() {
+            return;
+        }
+        let Some(path) = self.scenes.get(id).map(|s| s.path.clone()) else { return };
+        self.recovered = true;
+        let token = self.token();
+        self.wanted = Some(Wanted { id, token, since: Instant::now(), recover: true });
+        self.loader.request(Request { id, path, start: StartSpec::at(self.playhead), purpose: Purpose::Recover, token });
     }
 
     fn advance(&mut self, dt: Duration) {
         if self.paused || self.decoder.is_none() {
             return;
         }
-        self.playhead += dt;
-        if self.catch_up() {
-            return;
+        let speed = self.scenes.active_scene().map_or(1.0, |s| s.speed.clamp(0.25, 4.0));
+        self.playhead += dt.mul_f32(speed);
+        match self.catch_up() {
+            Step::Playing => {}
+            Step::Failed(e) => self.decode_failed(e),
+            Step::End => self.ended(),
         }
-        let end_mode = self.scenes.active.and_then(|id| self.scenes.get(id)).map(|s| s.end_mode);
-        match end_mode {
-            Some(EndMode::Loop) if self.error.is_none() => self.seek(Duration::ZERO),
-            // Hold (or a broken file): keep emitting the last frame.
-            _ => self.paused = true,
+    }
+
+    fn ended(&mut self) {
+        let Some(scene) = self.scenes.active_scene().cloned() else { return };
+        // Hold the last frame until something else shows.
+        self.paused = true;
+        let next = match scene.end_mode {
+            EndMode::Loop => {
+                self.paused = false;
+                self.seek(Duration::ZERO);
+                return;
+            }
+            EndMode::HoldLastFrame => return,
+            EndMode::ReturnToDefault => self.scenes.default_id.filter(|&d| d != scene.id),
+            EndMode::NextScene => self.scenes.neighbor(1),
+        };
+        if let Some(id) = next {
+            // Played to the end: a Resume scene starts over next time.
+            self.playhead = Duration::ZERO;
+            self.activate(id);
         }
+    }
+
+    /// Updates `out`; returns whether it changed.
+    fn compose(&mut self) -> bool {
+        if self.dirty {
+            self.dirty = false;
+            match (&self.current, self.scenes.active_scene()) {
+                (Some(f), Some(s)) => compose(f, &s.transform, &mut self.scene_out, OUT_W, OUT_H),
+                (Some(f), None) => compose(f, &Default::default(), &mut self.scene_out, OUT_W, OUT_H),
+                (None, _) => self.scene_out.copy_from_slice(&slate(OUT_W, OUT_H)),
+            }
+            if self.fade.is_none() {
+                self.out.copy_from_slice(&self.scene_out);
+                return true;
+            }
+        }
+        let Some((from, started)) = &self.fade else { return false };
+        let t = started.elapsed().as_millis() as u32 * 256 / self.transition.duration_ms.clamp(1, 5000);
+        if t >= 256 {
+            self.fade = None;
+            self.out.copy_from_slice(&self.scene_out);
+        } else {
+            blend(from, &self.scene_out, t, &mut self.out);
+        }
+        true
     }
 }
 
 fn run(rx: Receiver<EngineCommand>, frame: Arc<Mutex<OutputFrame>>, status: Arc<Mutex<Status>>) {
     if let Err(e) = decoder::init_thread() {
-        status.lock().unwrap().error = Some(format!("Media Foundation init failed: {e}"));
+        lock(&status).error = Some(format!("Media Foundation init failed: {e}"));
         return;
     }
-    let mut p = Player {
-        scenes: SceneManager::default(),
-        decoder: None,
-        current: None,
-        pending: None,
-        playhead: Duration::ZERO,
-        paused: false,
-        error: None,
-        dirty: false,
-    };
+    let mut p = Player::new();
     let interval = Duration::from_secs(1) / OUT_FPS;
     let start = Instant::now();
     let (mut tick, mut dropped, mut seq) = (0u64, 0u64, 0u64);
     let mut fps_window = (Instant::now(), 0u32, 0f32);
-    let mut out = slate();
     let mut camera = VirtualCamera::default();
     let mut shared: Option<SharedFrames> = None;
     let mut last_open_try: Option<Instant> = None;
@@ -291,35 +489,34 @@ fn run(rx: Receiver<EngineCommand>, frame: Arc<Mutex<OutputFrame>>, status: Arc<
                 }
             }
         }
+        while let Ok(msg) = p.loader.done.try_recv() {
+            p.loaded(msg);
+        }
+        p.check_timeout();
         p.advance(interval * ticks_due);
         ticks_due = 1;
 
         // The camera DLL creates the mapping once a consumer opens the camera; look for it.
-        let mut fresh_mapping = false;
+        let mut publish = false;
         if shared.is_none() && last_open_try.is_none_or(|t| t.elapsed() > Duration::from_secs(1)) {
             last_open_try = Some(Instant::now());
             if let Ok(s) = SharedFrames::open() {
                 tracing::info!("camera frame mapping opened: {}", s.name);
                 shared = Some(s);
-                fresh_mapping = true;
+                publish = true;
             }
         }
 
-        if p.dirty {
-            p.dirty = false;
-            match &p.current {
-                Some(f) => letterbox(f, &mut out, OUT_W, OUT_H),
-                None => out = slate(),
-            }
+        if p.compose() {
             seq += 1;
-            let mut fr = frame.lock().unwrap();
+            let mut fr = lock(&frame);
             fr.seq = seq;
-            fr.rgba.copy_from_slice(&out);
-            fresh_mapping = true;
+            fr.rgba.copy_from_slice(&p.out);
+            publish = true;
         }
         if let Some(s) = &shared {
-            if fresh_mapping {
-                rgba_to_nv12(&out, OUT_W as usize, OUT_H as usize, &mut nv12);
+            if publish {
+                rgba_to_nv12(&p.out, OUT_W as usize, OUT_H as usize, &mut nv12);
                 s.publish(&nv12);
             } else {
                 s.heartbeat(); // unchanged picture (paused / held): camera repeats it
@@ -345,8 +542,9 @@ fn run(rx: Receiver<EngineCommand>, frame: Arc<Mutex<OutputFrame>>, status: Arc<
             }
         }
 
-        *status.lock().unwrap() = Status {
+        *lock(&status) = Status {
             active: p.scenes.active,
+            loading: p.wanted.as_ref().filter(|w| !w.recover).map(|w| w.id),
             position: p.playhead,
             duration: p.decoder.as_ref().map_or(Duration::ZERO, |d| d.duration),
             paused: p.paused,
@@ -354,6 +552,7 @@ fn run(rx: Receiver<EngineCommand>, frame: Arc<Mutex<OutputFrame>>, status: Arc<
             dropped_frames: dropped,
             output_fps: fps_window.2,
             error: p.error.clone(),
+            crashed: false,
             camera: camera.state(),
             camera_in_use: shared.as_ref().is_some_and(|s| s.consumer_alive()),
         };
@@ -363,6 +562,22 @@ fn run(rx: Receiver<EngineCommand>, frame: Arc<Mutex<OutputFrame>>, status: Arc<
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    fn clip() -> PathBuf {
+        std::path::Path::new(env!("CARGO_MANIFEST_DIR")).join("../../assets/test_clip.mp4")
+    }
+
+    fn wait_for(e: &Engine, what: &str, f: impl Fn(&Status) -> bool) -> Status {
+        let deadline = Instant::now() + Duration::from_secs(5);
+        loop {
+            let s = lock(&e.status).clone();
+            if f(&s) {
+                return s;
+            }
+            assert!(Instant::now() < deadline, "timed out waiting for {what}: {s:?}");
+            std::thread::sleep(Duration::from_millis(20));
+        }
+    }
 
     #[test]
     fn engine_publishes_into_camera_mapping() {
@@ -382,49 +597,42 @@ mod tests {
         };
         assert!(got, "engine never published a frame");
         std::thread::sleep(Duration::from_millis(100));
-        assert!(e.status.lock().unwrap().camera_in_use);
-    }
-
-    #[test]
-    fn letterbox_centres_wide_source() {
-        // 4x1 white source into 4x4: one row band in the middle, black elsewhere.
-        let src = Frame { width: 4, height: 1, rgba: [255u8; 16].to_vec(), pts: Duration::ZERO };
-        let mut out = vec![9u8; 4 * 4 * 4];
-        letterbox(&src, &mut out, 4, 4);
-        let px = |x: usize, y: usize| out[(y * 4 + x) * 4];
-        assert_eq!(px(0, 0), 0);
-        assert_eq!(px(0, 3), 0);
-        assert_eq!(px(0, 1) + px(0, 2), 255, "exactly one white row near the centre");
+        assert!(lock(&e.status).camera_in_use);
     }
 
     #[test]
     fn engine_plays_and_switches() {
-        let clip = std::path::Path::new(env!("CARGO_MANIFEST_DIR")).join("../../assets/test_clip.mp4");
-        let scene = |id| VideoScene {
-            id,
-            name: format!("s{id}"),
-            path: clip.clone(),
-            hotkey: String::new(),
-            activation: Default::default(),
-            end_mode: EndMode::Loop,
-            position: Duration::ZERO,
-        };
         let e = Engine::start();
-        e.send(EngineCommand::SetScenes(vec![scene(1), scene(2)]));
+        e.send(EngineCommand::SetScenes(vec![VideoScene::new(1, "a", clip()), VideoScene::new(2, "b", clip())], None));
         e.send(EngineCommand::SwitchScene(1));
-        std::thread::sleep(Duration::from_millis(500));
-        let s = e.status.lock().unwrap().clone();
-        assert_eq!(s.active, Some(1));
+        let s = wait_for(&e, "scene 1 playing", |s| s.active == Some(1) && s.position > Duration::from_millis(200));
         assert!(s.error.is_none(), "{:?}", s.error);
-        assert!(s.position > Duration::from_millis(200));
-        assert!(e.frame.lock().unwrap().seq > 1, "frames are being published");
+        assert!(lock(&e.frame).seq > 1, "frames are being published");
 
         e.send(EngineCommand::NextScene);
-        let deadline = Instant::now() + Duration::from_secs(3);
-        while e.status.lock().unwrap().active != Some(2) && Instant::now() < deadline {
-            std::thread::sleep(Duration::from_millis(20));
-        }
-        let active = e.status.lock().unwrap().active;
-        assert_eq!(active, Some(2));
+        wait_for(&e, "scene 2", |s| s.active == Some(2));
+    }
+
+    #[test]
+    fn missing_file_keeps_previous_scene() {
+        let e = Engine::start();
+        e.send(EngineCommand::SetScenes(vec![VideoScene::new(1, "a", clip()), VideoScene::new(2, "gone", "Z:/missing.mp4")], None));
+        e.send(EngineCommand::SwitchScene(1));
+        wait_for(&e, "scene 1", |s| s.active == Some(1));
+        e.send(EngineCommand::SwitchScene(2));
+        let s = wait_for(&e, "load error", |s| s.error.is_some());
+        assert_eq!(s.active, Some(1));
+        assert!(s.error.unwrap().starts_with("gone:"));
+    }
+
+    #[test]
+    fn end_modes_move_on() {
+        // 2 s clip at 4x speed ends in ~0.5 s, then returns to the default scene.
+        let fast = VideoScene { speed: 4.0, end_mode: EndMode::ReturnToDefault, ..VideoScene::new(2, "fast", clip()) };
+        let e = Engine::start();
+        e.send(EngineCommand::SetScenes(vec![VideoScene::new(1, "home", clip()), fast], Some(1)));
+        e.send(EngineCommand::SwitchScene(2));
+        wait_for(&e, "scene 2", |s| s.active == Some(2));
+        wait_for(&e, "return to default", |s| s.active == Some(1));
     }
 }
