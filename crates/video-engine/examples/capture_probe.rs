@@ -1,6 +1,7 @@
 //! Local capture harness: opens "Rust Virtual Camera" like any camera app and checks the stream.
 //!   cargo run --release -p video-engine --example capture_probe [frames]
-//! Exit code 0 = frames arrived at 1280x720 NV12 with monotonic timestamps.
+//! Exit code 0 = NV12 frames in a supported mode arrived with monotonic timestamps; the format
+//! and measured FPS are printed so they can be checked against the studio's output setting.
 
 use std::time::{Duration, Instant};
 use windows::{Win32::Media::MediaFoundation::*, core::Result};
@@ -47,7 +48,13 @@ fn probe(frames: usize) -> Result<()> {
         let mt = reader.GetCurrentMediaType(stream)?;
         let size = mt.GetUINT64(&MF_MT_FRAME_SIZE)?;
         let subtype = mt.GetGUID(&MF_MT_SUBTYPE)?;
-        println!("format: {}x{} subtype {:?} (NV12 = {:?})", size >> 32, size as u32, subtype, MFVideoFormat_NV12);
+        let (w, h) = ((size >> 32) as usize, size as u32 as usize);
+        let rate = mt.GetUINT64(&MF_MT_FRAME_RATE)?;
+        println!("format: {w}x{h} @ {}/{} fps, NV12: {}", rate >> 32, rate as u32, subtype == MFVideoFormat_NV12);
+        let mode = video_engine::Mode { width: w as u32, height: h as u32, fps: ((rate >> 32) / (rate as u32).max(1) as u64) as u32 };
+        if subtype != MFVideoFormat_NV12 || !mode.is_supported() {
+            return Err(windows::core::Error::new(windows::Win32::Foundation::E_FAIL, format!("unexpected format {mode:?}")));
+        }
 
         let started = Instant::now();
         let (mut last_ts, mut got, mut distinct, mut prev_luma) = (i64::MIN, 0usize, 0usize, u64::MAX);
@@ -62,10 +69,10 @@ fn probe(frames: usize) -> Result<()> {
             let buf = sample.ConvertToContiguousBuffer()?;
             let (mut p, mut len) = (std::ptr::null_mut(), 0u32);
             buf.Lock(&mut p, None, Some(&mut len))?;
-            let y = std::slice::from_raw_parts(p, (len as usize).min(1280 * 720));
+            let y = std::slice::from_raw_parts(p, (len as usize).min(w * h));
             let luma = y.iter().step_by(97).map(|&v| v as u64).sum::<u64>();
             if got + 1 == frames && let Ok(path) = std::env::var("PROBE_SNAPSHOT") {
-                save_gray_bmp(&path, y, 1280, 720);
+                save_gray_bmp(&path, y, w, h);
                 println!("snapshot (luma) written to {path}");
             }
             buf.Unlock()?;
