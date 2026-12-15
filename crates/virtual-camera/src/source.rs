@@ -2,13 +2,14 @@
 //! Windows-Camera VirtualCamera sample (events, state rules, attributes).
 
 use crate::stream::Stream;
+use shared_memory::{ATTR_MODE, Mode};
 use std::{ffi::c_void, sync::Mutex};
 use windows::{
     Win32::Foundation::{E_INVALIDARG, E_NOTIMPL, ERROR_SET_NOT_FOUND, S_OK},
     Win32::Media::KernelStreaming::{IKsControl, IKsControl_Impl, KSCAMERAPROFILE_Legacy, KSIDENTIFIER},
     Win32::Media::MediaFoundation::*,
     Win32::System::Com::StructuredStorage::PROPVARIANT,
-    core::{ComObject, GUID, IUnknown, Interface, PCWSTR, Ref, Result, implement, w},
+    core::{ComObject, GUID, HSTRING, IUnknown, Interface, PCWSTR, Ref, Result, implement},
 };
 
 #[derive(Clone, Copy, PartialEq, Eq, Debug)]
@@ -37,14 +38,17 @@ pub fn create(activate_attrs: &IMFAttributes) -> Result<IMFMediaSource> {
         MFCreateAttributes(&mut attrs, 4)?;
         let attrs = attrs.unwrap();
         activate_attrs.CopyAllItems(&attrs)?;
-        if let Err(e) = add_sensor_profile(&attrs) {
+        // Set by the app on the virtual camera before Start; absent or unknown = 720p30.
+        let mode = Mode::unpack(activate_attrs.GetUINT64(&ATTR_MODE).unwrap_or(0));
+        crate::log(format!("source mode {}x{}@{}", mode.width, mode.height, mode.fps));
+        if let Err(e) = add_sensor_profile(&attrs, mode) {
             crate::log(format!("sensor profile skipped: {e}"));
         }
         let src = ComObject::new(Source {
             inner: Mutex::new(Inner { state: State::Stopped, queue: Some(MFCreateEventQueue()?), pd: None, attrs: Some(attrs), stream: None }),
         });
         let iface: IMFMediaSource = src.to_interface::<IMFMediaSourceEx>().cast()?;
-        let stream = Stream::create(iface.clone())?;
+        let stream = Stream::create(iface.clone(), mode)?;
         let pd = MFCreatePresentationDescriptor(Some(&[Some(stream.descriptor())]))?;
         pd.SelectStream(0)?;
         let mut i = src.inner.lock().unwrap();
@@ -54,12 +58,12 @@ pub fn create(activate_attrs: &IMFAttributes) -> Result<IMFMediaSource> {
     }
 }
 
-/// Same "legacy" profile the Microsoft sample advertises; lets Windows pick our 30 FPS type.
-unsafe fn add_sensor_profile(attrs: &IMFAttributes) -> Result<()> {
+/// Same "legacy" profile the Microsoft sample advertises; lets Windows pick our media type.
+unsafe fn add_sensor_profile(attrs: &IMFAttributes, mode: Mode) -> Result<()> {
     unsafe {
         let coll = MFCreateSensorProfileCollection()?;
         let p = MFCreateSensorProfile(&KSCAMERAPROFILE_Legacy, 0, PCWSTR::null())?;
-        p.AddProfileFilter(0, w!("((RES==;FRT<=30,1;SUT==))"))?;
+        p.AddProfileFilter(0, &HSTRING::from(format!("((RES==;FRT<={},1;SUT==))", mode.fps)))?;
         coll.AddProfile(&p)?;
         attrs.SetUnknown(&MF_DEVICEMFT_SENSORPROFILE_COLLECTION, &coll)
     }

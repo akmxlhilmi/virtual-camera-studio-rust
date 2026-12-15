@@ -9,7 +9,7 @@ use crate::{
     scene::{EndMode, SceneManager, StartSpec, Transition, TransitionKind, VideoScene},
 };
 use crossbeam_channel::{Receiver, Sender, unbounded};
-use shared_memory::{SharedFrames, rgba_to_nv12};
+use shared_memory::{Mode, SharedFrames, rgba_to_nv12};
 use std::{
     panic::{AssertUnwindSafe, catch_unwind},
     path::PathBuf,
@@ -17,11 +17,6 @@ use std::{
     thread::JoinHandle,
     time::{Duration, Instant},
 };
-
-// The camera's negotiated format; scene switches never change it.
-pub const OUT_W: u32 = shared_memory::WIDTH;
-pub const OUT_H: u32 = shared_memory::HEIGHT;
-pub const OUT_FPS: u32 = shared_memory::FPS;
 
 /// How long a switch may wait for its file before giving up and staying on the old scene.
 const LOAD_TIMEOUT: Duration = Duration::from_secs(3);
@@ -35,6 +30,8 @@ pub enum EngineCommand {
     /// Scene list and the default scene (target of `EndMode::ReturnToDefault`).
     SetScenes(Vec<VideoScene>, Option<u64>),
     SetTransition(Transition),
+    /// Output size and rate. Restarts the camera if it is on (apps must reopen it).
+    SetOutputMode(Mode),
     SwitchScene(u64),
     NextScene,
     PreviousScene,
@@ -55,10 +52,15 @@ pub struct Status {
     pub position: Duration,
     pub duration: Duration,
     pub paused: bool,
-    /// Output ticks emitted; also the monotonic output timeline (ticks / OUT_FPS).
-    pub ticks: u64,
+    pub mode: Mode,
+    /// Monotonic output timeline: one frame interval per tick, skipped ticks included.
+    pub output_time: Duration,
     pub dropped_frames: u64,
     pub output_fps: f32,
+    /// Average time to compose and convert one output frame.
+    pub compose_ms: f32,
+    /// Samples per second the camera delivers to apps (0 when nobody has it open).
+    pub camera_fps: f32,
     pub error: Option<String>,
     /// The engine thread panicked; create a new Engine to recover.
     pub crashed: bool,
@@ -67,9 +69,11 @@ pub struct Status {
     pub camera_in_use: bool,
 }
 
-/// Latest composed OUT_W x OUT_H RGBA frame. `seq` changes when the content does.
+/// Latest composed RGBA frame in the output mode. `seq` changes when the content does.
 pub struct OutputFrame {
     pub seq: u64,
+    pub width: u32,
+    pub height: u32,
     pub rgba: Vec<u8>,
 }
 
@@ -88,7 +92,7 @@ pub fn lock<T>(m: &Mutex<T>) -> MutexGuard<'_, T> {
 impl Engine {
     pub fn start() -> Self {
         let (tx, rx) = unbounded();
-        let frame = Arc::new(Mutex::new(OutputFrame { seq: 0, rgba: slate(OUT_W, OUT_H) }));
+        let frame = Arc::new(Mutex::new(OutputFrame { seq: 0, width: Mode::DEFAULT.width, height: Mode::DEFAULT.height, rgba: slate(Mode::DEFAULT.width, Mode::DEFAULT.height) }));
         let status = Arc::new(Mutex::new(Status::default()));
         let (f, s) = (frame.clone(), status.clone());
         let thread = std::thread::Builder::new()
@@ -145,6 +149,7 @@ enum Step {
 }
 
 struct Player {
+    mode: Mode,
     scenes: SceneManager,
     loader: Loader,
     cache: Vec<Cached>,
@@ -171,6 +176,7 @@ struct Player {
 impl Player {
     fn new() -> Self {
         Self {
+            mode: Mode::DEFAULT,
             scenes: SceneManager::default(),
             loader: Loader::spawn(),
             cache: Vec::new(),
@@ -186,8 +192,8 @@ impl Player {
             recovered: false,
             transition: Transition::default(),
             fade: None,
-            scene_out: slate(OUT_W, OUT_H),
-            out: slate(OUT_W, OUT_H),
+            scene_out: slate(Mode::DEFAULT.width, Mode::DEFAULT.height),
+            out: slate(Mode::DEFAULT.width, Mode::DEFAULT.height),
             dirty: false,
         }
     }
@@ -206,6 +212,7 @@ impl Player {
                 self.preload();
             }
             EngineCommand::SetTransition(t) => self.transition = t,
+            EngineCommand::SetOutputMode(m) => self.set_mode(m),
             EngineCommand::SwitchScene(id) => self.activate(id),
             EngineCommand::NextScene => self.step(1),
             EngineCommand::PreviousScene => self.step(-1),
@@ -433,14 +440,26 @@ impl Player {
         }
     }
 
+    fn set_mode(&mut self, m: Mode) {
+        if m == self.mode || !m.is_supported() {
+            return;
+        }
+        self.mode = m;
+        self.scene_out = slate(m.width, m.height);
+        self.out = slate(m.width, m.height);
+        self.fade = None;
+        self.dirty = true;
+    }
+
     /// Updates `out`; returns whether it changed.
     fn compose(&mut self) -> bool {
         if self.dirty {
             self.dirty = false;
+            let (w, h) = (self.mode.width, self.mode.height);
             match (&self.current, self.scenes.active_scene()) {
-                (Some(f), Some(s)) => compose(f, &s.transform, &mut self.scene_out, OUT_W, OUT_H),
-                (Some(f), None) => compose(f, &Default::default(), &mut self.scene_out, OUT_W, OUT_H),
-                (None, _) => self.scene_out.copy_from_slice(&slate(OUT_W, OUT_H)),
+                (Some(f), Some(s)) => compose(f, &s.transform, &mut self.scene_out, w, h),
+                (Some(f), None) => compose(f, &Default::default(), &mut self.scene_out, w, h),
+                (None, _) => self.scene_out.copy_from_slice(&slate(w, h)),
             }
             if self.fade.is_none() {
                 self.out.copy_from_slice(&self.scene_out);
@@ -459,29 +478,74 @@ impl Player {
     }
 }
 
+/// Once-a-second rates for the status line.
+struct Meter {
+    since: Instant,
+    ticks: u32,
+    compose: Duration,
+    camera_frames: Option<u64>,
+    output_fps: f32,
+    compose_ms: f32,
+    camera_fps: f32,
+}
+
+impl Meter {
+    fn new() -> Self {
+        Self { since: Instant::now(), ticks: 0, compose: Duration::ZERO, camera_frames: None, output_fps: 0.0, compose_ms: 0.0, camera_fps: 0.0 }
+    }
+
+    fn tick(&mut self, now: Instant, compose: Duration, camera_frames: Option<u64>) {
+        self.ticks += 1;
+        self.compose += compose;
+        let secs = now.duration_since(self.since).as_secs_f32();
+        if secs < 1.0 {
+            return;
+        }
+        self.output_fps = self.ticks as f32 / secs;
+        self.compose_ms = self.compose.as_secs_f32() * 1000.0 / self.ticks as f32;
+        self.camera_fps = match (self.camera_frames, camera_frames) {
+            (Some(a), Some(b)) => b.saturating_sub(a) as f32 / secs,
+            _ => 0.0,
+        };
+        (self.since, self.ticks, self.compose, self.camera_frames) = (now, 0, Duration::ZERO, camera_frames);
+    }
+}
+
 fn run(rx: Receiver<EngineCommand>, frame: Arc<Mutex<OutputFrame>>, status: Arc<Mutex<Status>>) {
     if let Err(e) = decoder::init_thread() {
         lock(&status).error = Some(format!("Media Foundation init failed: {e}"));
         return;
     }
     let mut p = Player::new();
-    let interval = Duration::from_secs(1) / OUT_FPS;
-    let start = Instant::now();
+    let mut interval = Duration::from_secs(1) / p.mode.fps;
+    let mut start = Instant::now();
     let (mut tick, mut dropped, mut seq) = (0u64, 0u64, 0u64);
-    let mut fps_window = (Instant::now(), 0u32, 0f32);
+    let mut output_time = Duration::ZERO;
+    let mut meter = Meter::new();
     let mut camera = VirtualCamera::default();
     let mut shared: Option<SharedFrames> = None;
     let mut last_open_try: Option<Instant> = None;
-    let mut nv12 = vec![0u8; shared_memory::FRAME_LEN];
+    let mut nv12 = vec![0u8; p.mode.frame_len()];
     let mut ticks_due = 1u32; // >1 after a stall, so playback keeps wall-clock pace
 
     loop {
         while let Ok(cmd) = rx.try_recv() {
             match cmd {
-                EngineCommand::StartCamera => camera.start(),
+                EngineCommand::StartCamera => camera.start(p.mode),
                 EngineCommand::StopCamera => camera.stop(),
                 EngineCommand::ToggleCamera if camera.is_running() => camera.stop(),
-                EngineCommand::ToggleCamera => camera.start(),
+                EngineCommand::ToggleCamera => camera.start(p.mode),
+                EngineCommand::SetOutputMode(m) if m != p.mode && m.is_supported() => {
+                    p.handle(EngineCommand::SetOutputMode(m));
+                    nv12 = vec![0u8; m.frame_len()];
+                    // New cadence: restart the deadline schedule.
+                    (interval, start, tick) = (Duration::from_secs(1) / m.fps, Instant::now(), 0);
+                    // The camera's media type is fixed per session; consumers must reopen it.
+                    if camera.is_running() {
+                        camera.stop();
+                        camera.start(m);
+                    }
+                }
                 cmd => {
                     if !p.handle(cmd) {
                         return; // camera drops here: stopped and removed
@@ -494,6 +558,7 @@ fn run(rx: Receiver<EngineCommand>, frame: Arc<Mutex<OutputFrame>>, status: Arc<
         }
         p.check_timeout();
         p.advance(interval * ticks_due);
+        output_time += interval * ticks_due;
         ticks_due = 1;
 
         // The camera DLL creates the mapping once a consumer opens the camera; look for it.
@@ -507,29 +572,31 @@ fn run(rx: Receiver<EngineCommand>, frame: Arc<Mutex<OutputFrame>>, status: Arc<
             }
         }
 
-        if p.compose() {
+        let work = Instant::now();
+        let changed = p.compose();
+        let mut busy = work.elapsed(); // compose + convert, not waits on the preview lock
+        if changed {
             seq += 1;
             let mut fr = lock(&frame);
-            fr.seq = seq;
-            fr.rgba.copy_from_slice(&p.out);
+            (fr.seq, fr.width, fr.height) = (seq, p.mode.width, p.mode.height);
+            fr.rgba.clone_from(&p.out);
             publish = true;
         }
         if let Some(s) = &shared {
             if publish {
-                rgba_to_nv12(&p.out, OUT_W as usize, OUT_H as usize, &mut nv12);
-                s.publish(&nv12);
+                let t = Instant::now();
+                rgba_to_nv12(&p.out, p.mode.width as usize, p.mode.height as usize, &mut nv12);
+                s.publish(p.mode, &nv12);
+                busy += t.elapsed();
             } else {
                 s.heartbeat(); // unchanged picture (paused / held): camera repeats it
             }
         }
+        let now = Instant::now();
+        meter.tick(now, busy, shared.as_ref().map(|s| s.consumer_frames()));
 
         // Deadlines come from the start instant, so rounding never accumulates.
         tick += 1;
-        fps_window.1 += 1;
-        let now = Instant::now();
-        if now.duration_since(fps_window.0) >= Duration::from_secs(1) {
-            fps_window = (now, 0, fps_window.1 as f32 / now.duration_since(fps_window.0).as_secs_f32());
-        }
         let deadline = start + interval * tick as u32;
         if now < deadline {
             std::thread::sleep(deadline - now);
@@ -537,7 +604,9 @@ fn run(rx: Receiver<EngineCommand>, frame: Arc<Mutex<OutputFrame>>, status: Arc<
             let behind = (now - start).as_nanos() / interval.as_nanos();
             if behind as u64 > tick {
                 dropped += behind as u64 - tick;
-                ticks_due += (behind as u64 - tick) as u32;
+                // Catch up at most 4 frames per tick: under sustained overload, decoding every
+                // skipped frame would make the next tick later still (a spiral). Playback slows instead.
+                ticks_due = (ticks_due + (behind as u64 - tick) as u32).min(4);
                 tick = behind as u64;
             }
         }
@@ -548,9 +617,12 @@ fn run(rx: Receiver<EngineCommand>, frame: Arc<Mutex<OutputFrame>>, status: Arc<
             position: p.playhead,
             duration: p.decoder.as_ref().map_or(Duration::ZERO, |d| d.duration),
             paused: p.paused,
-            ticks: tick,
+            mode: p.mode,
+            output_time,
             dropped_frames: dropped,
-            output_fps: fps_window.2,
+            output_fps: meter.output_fps,
+            compose_ms: meter.compose_ms,
+            camera_fps: meter.camera_fps,
             error: p.error.clone(),
             crashed: false,
             camera: camera.state(),
@@ -558,7 +630,6 @@ fn run(rx: Receiver<EngineCommand>, frame: Arc<Mutex<OutputFrame>>, status: Arc<
         };
     }
 }
-
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -586,18 +657,31 @@ mod tests {
             return; // a real camera session owns it; nothing to test against
         };
         let e = Engine::start();
-        let mut buf = vec![0u8; shared_memory::FRAME_LEN];
-        let deadline = Instant::now() + Duration::from_secs(3);
-        let got = loop {
-            match consumer.read(0, &mut buf) {
-                shared_memory::Read::New(_) => break true,
-                _ if Instant::now() > deadline => break false,
-                _ => std::thread::sleep(Duration::from_millis(50)),
+        let got = |mode: Mode| {
+            let mut buf = vec![0u8; mode.frame_len()];
+            let deadline = Instant::now() + Duration::from_secs(3);
+            loop {
+                match consumer.read(mode, 0, &mut buf) {
+                    shared_memory::Read::New(_) => break true,
+                    _ if Instant::now() > deadline => break false,
+                    _ => std::thread::sleep(Duration::from_millis(5)),
+                }
             }
         };
-        assert!(got, "engine never published a frame");
+        assert!(got(Mode::DEFAULT), "engine never published a frame");
         std::thread::sleep(Duration::from_millis(100));
         assert!(lock(&e.status).camera_in_use);
+
+        // Parallel tests publish 720p frames into the same mapping: keep ours changing every tick.
+        let big = Mode { width: 1920, height: 1080, fps: 60 };
+        e.send(EngineCommand::SetScenes(vec![VideoScene::new(1, "a", clip())], None));
+        e.send(EngineCommand::SwitchScene(1));
+        e.send(EngineCommand::SetOutputMode(big));
+        assert!(got(big), "engine never published in the new mode");
+        let s = wait_for(&e, "60 fps cadence", |s| s.output_fps > 55.0);
+        println!("1080p60: compose {:.2} ms/frame, {:.1} fps", s.compose_ms, s.output_fps);
+        assert_eq!(s.mode, big);
+        assert_eq!(lock(&e.frame).rgba.len(), 1920 * 1080 * 4);
     }
 
     #[test]

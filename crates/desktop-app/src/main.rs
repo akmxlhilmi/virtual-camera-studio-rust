@@ -2,13 +2,23 @@
 
 mod hotkeys;
 mod settings;
+mod tray;
 
 use eframe::egui::{self, Color32, ColorImage, TextureHandle, TextureOptions};
 use hotkeys::{Binding, Hotkeys};
 use settings::Profile;
-use std::{path::PathBuf, time::Duration};
+use raw_window_handle::{HasWindowHandle, RawWindowHandle};
+use std::{
+    path::PathBuf,
+    sync::{
+        Arc, Mutex,
+        atomic::{AtomicBool, Ordering},
+    },
+    time::Duration,
+};
+use tray::Tray;
 use video_engine::{
-    ActivationMode, CameraState, EndMode, Engine, EngineCommand, Fit, OUT_FPS, OUT_H, OUT_W, TransitionKind, VideoScene, lock,
+    ActivationMode, CameraState, EndMode, Engine, EngineCommand, Fit, MODES, TransitionKind, VideoScene, lock,
 };
 
 fn main() -> eframe::Result {
@@ -32,6 +42,10 @@ struct App {
     scenes_dirty: bool,
     hotkeys_dirty: bool,
     seek_drag: Option<f64>,
+    tray: Option<Tray>,
+    tray_engine: tray::EngineSlot,
+    /// Set by the tray's Exit item.
+    exiting: Arc<AtomicBool>,
 }
 
 enum Act {
@@ -50,6 +64,9 @@ impl App {
             .map_err(|e| warning = Some(format!("Global hotkeys unavailable: {e}")))
             .ok();
         Self {
+            tray: None,
+            tray_engine: Arc::new(Mutex::new(engine.sender())),
+            exiting: Arc::new(AtomicBool::new(false)),
             engine,
             hotkeys,
             profile,
@@ -62,12 +79,26 @@ impl App {
             hotkeys_dirty: true,
             seek_drag: None,
         }
+        .with_tray(cc)
+    }
+
+    fn with_tray(mut self, cc: &eframe::CreationContext<'_>) -> Self {
+        let hwnd = match cc.window_handle().map(|h| h.as_raw()) {
+            Ok(RawWindowHandle::Win32(h)) => h.hwnd.get(),
+            _ => return self,
+        };
+        match Tray::new(hwnd, cc.egui_ctx.clone(), self.tray_engine.clone(), self.exiting.clone()) {
+            Ok(t) => self.tray = Some(t),
+            Err(e) => self.warning = Some(format!("Tray icon unavailable: {e}")),
+        }
+        self
     }
 
     /// After an engine crash: fresh engine, hotkeys re-pointed at it.
     fn restart_engine(&mut self) {
         self.hotkeys = None; // unregister before the new set claims the same keys
         self.engine = start_engine(&self.profile);
+        *self.tray_engine.lock().unwrap() = self.engine.sender();
         self.hotkeys = Hotkeys::new(self.engine.sender())
             .map_err(|e| self.warning = Some(format!("Global hotkeys unavailable: {e}")))
             .ok();
@@ -139,7 +170,10 @@ impl App {
             return;
         }
         self.last_seq = frame.seq;
-        let img = ColorImage::from_rgba_unmultiplied([OUT_W as usize, OUT_H as usize], &frame.rgba);
+        // Copy out and unlock before converting: the engine thread needs this lock every frame.
+        let (size, rgba) = ([frame.width as usize, frame.height as usize], frame.rgba.clone());
+        drop(frame);
+        let img = ColorImage::from_rgba_unmultiplied(size, &rgba);
         match &mut self.texture {
             Some(t) => t.set(img, TextureOptions::LINEAR),
             None => self.texture = Some(ctx.load_texture("preview", img, TextureOptions::LINEAR)),
@@ -149,6 +183,7 @@ impl App {
 
 fn start_engine(profile: &Profile) -> Engine {
     let engine = Engine::start();
+    engine.send(EngineCommand::SetOutputMode(profile.camera.mode()));
     engine.send(EngineCommand::SetScenes(profile.scenes.clone(), profile.default_scene_id));
     engine.send(EngineCommand::SetTransition(profile.transition));
     if let Some(id) = profile.default_scene_id {
@@ -198,13 +233,23 @@ impl eframe::App for App {
     fn ui(&mut self, ui: &mut egui::Ui, _frame: &mut eframe::Frame) {
         self.sync();
         let ctx = ui.ctx().clone();
+        if self.exiting.load(Ordering::Relaxed) {
+            ctx.send_viewport_cmd(egui::ViewportCommand::Close);
+        }
         self.update_texture(&ctx);
         ctx.request_repaint_after(Duration::from_millis(15));
         let status = lock(&self.engine.status).clone();
 
         egui::CentralPanel::default().show(ui, |ui| {
             egui::ScrollArea::vertical().show(ui, |ui| {
-                ui.heading("Rust Virtual Camera Studio");
+                ui.horizontal(|ui| {
+                    ui.heading("Rust Virtual Camera Studio");
+                    if let Some(t) = &self.tray
+                        && ui.button("Minimize to tray").on_hover_text("Keeps running; hotkeys still work").clicked()
+                    {
+                        t.hide_window();
+                    }
+                });
                 if let Some(w) = &self.warning {
                     ui.colored_label(Color32::LIGHT_RED, w);
                 }
@@ -212,7 +257,8 @@ impl eframe::App for App {
                 // Output preview
                 let w = ui.available_width().min(800.0);
                 if let Some(t) = &self.texture {
-                    ui.image((t.id(), egui::vec2(w, w * OUT_H as f32 / OUT_W as f32)));
+                    let [tw, th] = t.resolution();
+                    ui.image((t.id(), egui::vec2(w, w * th as f32 / tw as f32)));
                 }
 
                 ui.horizontal(|ui| {
@@ -236,10 +282,14 @@ impl eframe::App for App {
                     }
                 });
                 ui.label(format!(
-                    "{OUT_W} x {OUT_H} | {OUT_FPS} FPS target, {:.1} actual | Dropped frames: {} | Output time {}",
+                    "{} x {} | {} FPS target, {:.1} actual | Compose {:.1} ms | Dropped frames: {} | Output time {}",
+                    status.mode.width,
+                    status.mode.height,
+                    status.mode.fps,
                     status.output_fps,
+                    status.compose_ms,
                     status.dropped_frames,
-                    mmss(Duration::from_secs(status.ticks / OUT_FPS as u64)),
+                    mmss(status.output_time),
                 ));
                 if let Some(id) = status.loading {
                     let name = self.profile.scenes.iter().find(|s| s.id == id).map_or("", |s| &s.name);
@@ -269,7 +319,9 @@ impl eframe::App for App {
 
                 ui.horizontal(|ui| {
                     let (text, colour) = match &status.camera {
-                        CameraState::On if status.camera_in_use => ("Camera: ACTIVE (in use)".to_string(), Color32::LIGHT_GREEN),
+                        CameraState::On if status.camera_in_use => {
+                            (format!("Camera: ACTIVE (in use, {:.1} FPS to apps)", status.camera_fps), Color32::LIGHT_GREEN)
+                        }
                         CameraState::On => ("Camera: ACTIVE (waiting for an app to open it)".to_string(), Color32::LIGHT_GREEN),
                         CameraState::Starting => ("Camera: starting...".to_string(), Color32::YELLOW),
                         CameraState::Off => ("Camera: OFF".to_string(), Color32::GRAY),
@@ -283,6 +335,19 @@ impl eframe::App for App {
                         self.engine.send(EngineCommand::StopCamera);
                     }
                     ui.label(format!("'{}'", video_engine::CAMERA_NAME));
+                    let current = self.profile.camera.mode();
+                    let label = |m: video_engine::Mode| format!("{}p{}", m.height, m.fps);
+                    egui::ComboBox::from_id_salt("mode").selected_text(label(current)).show_ui(ui, |ui| {
+                        for m in MODES {
+                            if ui.selectable_label(m == current, label(m)).clicked() && m != current {
+                                self.profile.camera = m.into();
+                                self.engine.send(EngineCommand::SetOutputMode(m));
+                                self.scenes_dirty = true; // saves the profile
+                            }
+                        }
+                    })
+                    .response
+                    .on_hover_text("Changing the format restarts the camera; apps using it must reopen it.");
                     ui.colored_label(colour, text);
                 });
 
@@ -341,7 +406,7 @@ impl eframe::App for App {
                                 if before != (s.activation, s.end_mode) {
                                     self.scenes_dirty = true;
                                 }
-                                ui.collapsing(egui::RichText::new("Picture & speed").small(), |ui| {
+                                egui::CollapsingHeader::new(egui::RichText::new("Picture & speed").small()).id_salt(("pic", s.id)).show(ui, |ui| {
                                     if scene_picture_ui(ui, s) {
                                         self.scenes_dirty = true;
                                     }

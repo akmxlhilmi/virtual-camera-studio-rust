@@ -3,7 +3,7 @@ use std::{
     io,
     path::{Path, PathBuf},
 };
-use video_engine::{Transition, VideoScene};
+use video_engine::{Mode, Transition, VideoScene};
 
 pub const SCHEMA_VERSION: u32 = 1;
 
@@ -29,6 +29,35 @@ impl Default for GlobalKeys {
     }
 }
 
+/// Camera output format; only the combinations in `video_engine::MODES` are used.
+#[derive(Clone, Copy, Debug, Serialize, Deserialize, PartialEq)]
+#[serde(default)]
+pub struct CameraSettings {
+    pub width: u32,
+    pub height: u32,
+    pub fps: u32,
+}
+
+impl Default for CameraSettings {
+    fn default() -> Self {
+        Self::from(Mode::DEFAULT)
+    }
+}
+
+impl From<Mode> for CameraSettings {
+    fn from(m: Mode) -> Self {
+        Self { width: m.width, height: m.height, fps: m.fps }
+    }
+}
+
+impl CameraSettings {
+    /// Unsupported combinations (hand-edited profile) fall back to the default.
+    pub fn mode(&self) -> Mode {
+        let m = Mode { width: self.width, height: self.height, fps: self.fps };
+        if m.is_supported() { m } else { Mode::DEFAULT }
+    }
+}
+
 #[derive(Clone, Debug, Serialize, Deserialize)]
 #[serde(default)]
 pub struct Profile {
@@ -37,6 +66,7 @@ pub struct Profile {
     pub scenes: Vec<VideoScene>,
     pub hotkeys: GlobalKeys,
     pub transition: Transition,
+    pub camera: CameraSettings,
 }
 
 impl Default for Profile {
@@ -47,6 +77,7 @@ impl Default for Profile {
             scenes: vec![],
             hotkeys: GlobalKeys::default(),
             transition: Transition::default(),
+            camera: CameraSettings::default(),
         }
     }
 }
@@ -100,9 +131,9 @@ mod tests {
     #[test]
     fn roundtrip_and_spec_example_parses() {
         let path = tmp_path("roundtrip");
-        // Shape from the spec's profile.json (camera section is ignored for now); old profiles
+        // Shape from the spec's profile.json; old profiles
         // without transform/speed/transition fields must still load.
-        let spec = r#"{"schema_version":1,"default_scene_id":1,"camera":{"fps":30},
+        let spec = r#"{"schema_version":1,"default_scene_id":1,"camera":{"fps":60},
             "transition":{"type":"crossfade","duration_ms":200},
             "scenes":[{"id":1,"name":"Intro","path":"C:/Videos/intro.mp4","hotkey":"F1","activation":"restart","end_mode":"loop"},
                       {"id":2,"name":"Two","path":"C:/v2.mp4","activation":"continuous","end_mode":"return_to_default",
@@ -117,6 +148,8 @@ mod tests {
         assert!(p.scenes[1].transform.mirror && p.scenes[1].transform.fit == video_engine::Fit::Fill);
         assert_eq!((p.scenes[0].speed, p.scenes[1].speed), (1.0, 2.0));
         assert_eq!(p.transition.kind, video_engine::TransitionKind::Crossfade);
+        assert_eq!(p.camera.mode(), Mode { width: 1280, height: 720, fps: 60 }, "missing fields keep defaults");
+        assert_eq!(CameraSettings { width: 640, height: 480, fps: 30 }.mode(), Mode::DEFAULT);
 
         save(&path, &p).unwrap();
         let (p2, _) = load(&path);

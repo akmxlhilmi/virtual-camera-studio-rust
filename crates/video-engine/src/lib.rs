@@ -7,6 +7,6 @@ pub mod scene;
 
 pub use camera::CameraState;
 pub use compose::{Fit, Transform};
-pub use engine::{Engine, EngineCommand, OUT_FPS, OUT_H, OUT_W, OutputFrame, Status, lock};
+pub use engine::{Engine, EngineCommand, OutputFrame, Status, lock};
 pub use scene::{ActivationMode, EndMode, Transition, TransitionKind, VideoScene};
-pub use shared_memory::CAMERA_NAME;
+pub use shared_memory::{CAMERA_NAME, MODES, Mode};

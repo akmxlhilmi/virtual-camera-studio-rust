@@ -6,3 +6,9 @@ members = [
     "crates/virtual-camera",
     "crates/shared-memory",
 ]
+
+# Per-pixel compose/convert code is ~50x slower unoptimized; 1080p60 needs it fast even in dev.
+[profile.dev.package.video-engine]
+opt-level = 3
+[profile.dev.package.shared-memory]
+opt-level = 3

@@ -34,7 +34,8 @@ impl VirtualCamera {
         self.thread.as_ref().is_some_and(|t| !t.is_finished())
     }
 
-    pub fn start(&mut self) {
+    /// Starts a camera that offers `mode`; the source DLL reads it from the camera's attributes.
+    pub fn start(&mut self, mode: shared_memory::Mode) {
         if self.is_running() {
             return;
         }
@@ -44,7 +45,7 @@ impl VirtualCamera {
         self.stop = Some(tx);
         self.thread = Some(std::thread::spawn(move || {
             let set = |s| *state.lock().unwrap() = s;
-            let cam = match create_and_start() {
+            let cam = match create_and_start(mode) {
                 Ok(c) => c,
                 Err(e) => {
                     tracing::warn!("virtual camera: {e}");
@@ -80,7 +81,7 @@ impl Drop for VirtualCamera {
     }
 }
 
-fn create_and_start() -> windows::core::Result<IMFVirtualCamera> {
+fn create_and_start(mode: shared_memory::Mode) -> windows::core::Result<IMFVirtualCamera> {
     crate::decoder::init_thread()?;
     unsafe {
         let cam = MFCreateVirtualCamera(
@@ -91,6 +92,7 @@ fn create_and_start() -> windows::core::Result<IMFVirtualCamera> {
             &HSTRING::from(shared_memory::CLSID_STR),
             None,
         )?;
+        cam.SetUINT64(&shared_memory::ATTR_MODE, mode.pack())?;
         cam.Start(None)?;
         Ok(cam)
     }

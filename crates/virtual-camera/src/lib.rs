@@ -137,7 +137,7 @@ extern "system" fn DllUnregisterServer() -> HRESULT {
 #[cfg(test)]
 mod tests {
     use super::*;
-    use shared_memory::FRAME_LEN;
+    use shared_memory::Mode;
     use windows::{
         Win32::Media::MediaFoundation::*,
         Win32::System::Com::{COINIT_MULTITHREADED, CoInitializeEx, StructuredStorage::PROPVARIANT},
@@ -163,12 +163,19 @@ mod tests {
             let factory = IClassFactory::from_raw(p);
             let activate: IMFActivate = factory.CreateInstance(None::<&IUnknown>).unwrap();
             activate.SetUINT32(&GUID::from_u128(1), 7).unwrap(); // attribute store works
+            let mode = Mode { width: 1920, height: 1080, fps: 60 };
+            activate.SetUINT64(&shared_memory::ATTR_MODE, mode.pack()).unwrap();
             let source: IMFMediaSourceEx = activate.ActivateObject().unwrap();
             assert_eq!(source.GetCharacteristics().unwrap(), MFMEDIASOURCE_IS_LIVE.0 as u32);
             assert_eq!(source.GetSourceAttributes().unwrap().GetUINT32(&GUID::from_u128(1)).unwrap(), 7);
             assert_eq!(source.GetStreamAttributes(0).unwrap().GetUINT32(&MF_DEVICESTREAM_FRAMESERVER_SHARED).unwrap(), 1);
 
             let pd = source.CreatePresentationDescriptor().unwrap();
+            let (mut selected, mut sd) = (Default::default(), None);
+            pd.GetStreamDescriptorByIndex(0, &mut selected, &mut sd).unwrap();
+            let mt = sd.unwrap().GetMediaTypeHandler().unwrap().GetCurrentMediaType().unwrap();
+            assert_eq!(mt.GetUINT64(&MF_MT_FRAME_SIZE).unwrap(), (1920 << 32) | 1080, "mode attribute picks the media type");
+            assert_eq!(mt.GetUINT64(&MF_MT_FRAME_RATE).unwrap(), (60 << 32) | 1);
             source.Start(&pd, &GUID::zeroed(), &PROPVARIANT::default()).unwrap();
             let (t, v) = next_event(&source.cast().unwrap());
             assert_eq!(t, MENewStream.0 as u32);
@@ -183,7 +190,7 @@ mod tests {
                 let (t, v) = next_event(&stream_events);
                 assert_eq!(t, MEMediaSample.0 as u32);
                 let sample: IMFSample = IUnknown::try_from(&v).unwrap().cast().unwrap();
-                assert!(sample.GetTotalLength().unwrap() as usize >= FRAME_LEN);
+                assert!(sample.GetTotalLength().unwrap() as usize >= mode.frame_len());
                 let ts = sample.GetSampleTime().unwrap();
                 assert!(ts > last, "timestamps are monotonic");
                 last = ts;

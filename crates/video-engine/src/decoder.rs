@@ -46,10 +46,12 @@ impl Decoder {
     pub fn open(path: &Path) -> Result<Self> {
         unsafe {
             let mut attrs = None;
-            MFCreateAttributes(&mut attrs, 1)?;
+            MFCreateAttributes(&mut attrs, 2)?;
             let attrs = attrs.unwrap();
-            // Lets the reader convert YUV → RGB32 for us.
-            attrs.SetUINT32(&MF_SOURCE_READER_ENABLE_VIDEO_PROCESSING, 1)?;
+            // Lets the reader convert YUV → RGB32 for us; the advanced processor is the faster
+            // (multithreaded) converter, and hardware decoders may be used when present.
+            attrs.SetUINT32(&MF_SOURCE_READER_ENABLE_ADVANCED_VIDEO_PROCESSING, 1)?;
+            attrs.SetUINT32(&MF_READWRITE_ENABLE_HARDWARE_TRANSFORMS, 1)?;
             let reader = MFCreateSourceReaderFromURL(&HSTRING::from(path.as_os_str()), &attrs)?;
 
             reader.SetStreamSelection(MF_SOURCE_READER_ALL_STREAMS.0 as u32, false)?;

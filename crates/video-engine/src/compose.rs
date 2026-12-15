@@ -102,21 +102,31 @@ pub fn compose(src: &Frame, t: &Transform, out: &mut [u8], ow: u32, oh: u32) {
         .collect();
 
     let px = |x: usize, y: usize| &src.rgba[(y * sw + x) * 4..(y * sw + x) * 4 + 3];
-    for (y, rt) in row_taps.iter().enumerate() {
-        let Some(rt) = rt else { continue };
-        let row = &mut out[y * ow as usize * 4..(y + 1) * ow as usize * 4];
-        for (x, ct) in col_taps.iter().enumerate() {
-            let Some(ct) = ct else { continue };
-            let (tx, ty) = if swapped { (rt, ct) } else { (ct, rt) };
-            let (a, b, cc, d) = (px(tx.i0, ty.i0), px(tx.i1, ty.i0), px(tx.i0, ty.i1), px(tx.i1, ty.i1));
-            let dst = &mut row[x * 4..x * 4 + 3];
-            for k in 0..3 {
-                let top = a[k] as u32 * (256 - tx.w) + b[k] as u32 * tx.w;
-                let bottom = cc[k] as u32 * (256 - tx.w) + d[k] as u32 * tx.w;
-                dst[k] = ((top * (256 - ty.w) + bottom * ty.w) >> 16) as u8;
+    let rows = |out: &mut [u8], first: usize| {
+        for (dy, row) in out.chunks_exact_mut(ow as usize * 4).enumerate() {
+            let Some(rt) = &row_taps[first + dy] else { continue };
+            for (x, ct) in col_taps.iter().enumerate() {
+                let Some(ct) = ct else { continue };
+                let (tx, ty) = if swapped { (rt, ct) } else { (ct, rt) };
+                let (a, b, cc, d) = (px(tx.i0, ty.i0), px(tx.i1, ty.i0), px(tx.i0, ty.i1), px(tx.i1, ty.i1));
+                let dst = &mut row[x * 4..x * 4 + 3];
+                for k in 0..3 {
+                    let top = a[k] as u32 * (256 - tx.w) + b[k] as u32 * tx.w;
+                    let bottom = cc[k] as u32 * (256 - tx.w) + d[k] as u32 * tx.w;
+                    dst[k] = ((top * (256 - ty.w) + bottom * ty.w) >> 16) as u8;
+                }
             }
         }
-    }
+    };
+    // Bands of rows on all cores: 1080p is ~15 ms single-threaded, over a 60 FPS budget.
+    let threads = std::thread::available_parallelism().map_or(1, |n| n.get()).min(8);
+    let band = (oh as usize).div_ceil(threads).max(1);
+    std::thread::scope(|s| {
+        for (i, chunk) in out.chunks_mut(band * ow as usize * 4).enumerate() {
+            let rows = &rows;
+            s.spawn(move || rows(chunk, i * band));
+        }
+    });
 }
 
 /// out = from * (1 - t) + to * t, with t in 0..=256.

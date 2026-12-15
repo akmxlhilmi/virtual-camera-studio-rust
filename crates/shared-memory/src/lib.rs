@@ -1,6 +1,7 @@
 //! Frame transport between the desktop app (producer) and the camera source DLL (consumer).
 //!
-//! Layout of the mapping: a 4 KiB [`Header`] followed by one NV12 frame.
+//! Layout of the mapping: a 4 KiB [`Header`] followed by one NV12 frame of the header's mode
+//! (space reserved for the largest mode).
 //! Publication uses a seqlock: `seq` is odd while the producer writes, even when the frame is
 //! consistent. The reader copies the frame and retries if `seq` moved, so it never keeps a torn
 //! frame. Only atomics and plain bytes live in the mapping; no pointers cross processes.
@@ -28,16 +29,60 @@ pub const CLSID: GUID = GUID::from_u128(0xB2115BE6_510B_4E68_938E_0B086B79D8C8);
 pub const CLSID_STR: &str = "{B2115BE6-510B-4E68-938E-0B086B79D8C8}";
 pub const CAMERA_NAME: &str = "Rust Virtual Camera";
 
-pub const WIDTH: u32 = 1280;
-pub const HEIGHT: u32 = 720;
-pub const FPS: u32 = 30;
-pub const FRAME_LEN: usize = (WIDTH * HEIGHT * 3 / 2) as usize;
+/// Output format negotiated with the camera consumer; fixed for a camera session.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct Mode {
+    pub width: u32,
+    pub height: u32,
+    pub fps: u32,
+}
+
+impl Mode {
+    pub const DEFAULT: Mode = Mode { width: 1280, height: 720, fps: 30 };
+
+    pub fn frame_len(&self) -> usize {
+        (self.width * self.height * 3 / 2) as usize
+    }
+
+    pub fn is_supported(&self) -> bool {
+        MODES.contains(self)
+    }
+
+    /// For the `ATTR_MODE` attribute: 16 bits each of width, height, fps.
+    pub fn pack(&self) -> u64 {
+        ((self.width as u64) << 32) | ((self.height as u64) << 16) | self.fps as u64
+    }
+
+    /// Unknown or unsupported values fall back to the default mode.
+    pub fn unpack(v: u64) -> Mode {
+        let m = Mode { width: (v >> 32) as u32 & 0xFFFF, height: (v >> 16) as u32 & 0xFFFF, fps: v as u32 & 0xFFFF };
+        if m.is_supported() { m } else { Mode::DEFAULT }
+    }
+}
+
+impl Default for Mode {
+    fn default() -> Self {
+        Mode::DEFAULT
+    }
+}
+
+pub const MODES: [Mode; 4] = [
+    Mode { width: 1280, height: 720, fps: 30 },
+    Mode { width: 1280, height: 720, fps: 60 },
+    Mode { width: 1920, height: 1080, fps: 30 },
+    Mode { width: 1920, height: 1080, fps: 60 },
+];
+pub const MAX_FRAME_LEN: usize = 1920 * 1080 * 3 / 2;
+
+/// Attribute the app sets on the virtual camera before Start; the source reads it from its
+/// activation attributes to pick the media type. UINT64, see [`Mode::pack`].
+pub const ATTR_MODE: GUID = GUID::from_u128(0x6F1A2C4E_8B3D_4F7A_9C21_5E0D3B7A6C10);
 
 pub const MAGIC: u32 = u32::from_le_bytes(*b"RVCF");
-pub const VERSION: u32 = 1;
+pub const VERSION: u32 = 2;
 pub const FOURCC_NV12: u32 = u32::from_le_bytes(*b"NV12");
 const HEADER_SIZE: usize = 4096;
-const MAP_SIZE: usize = HEADER_SIZE + FRAME_LEN;
+const MAP_SIZE: usize = HEADER_SIZE + MAX_FRAME_LEN;
 /// A producer or consumer silent for longer than this is treated as gone.
 pub const STALE_MS: u64 = 1000;
 
@@ -51,6 +96,7 @@ pub struct Header {
     pub version: AtomicU32,
     pub width: AtomicU32,
     pub height: AtomicU32,
+    pub fps: AtomicU32,
     pub fourcc: AtomicU32,
     pub frame_len: AtomicU32,
     pub seq: AtomicU64,
@@ -58,6 +104,8 @@ pub struct Header {
     pub producer_heartbeat_ms: AtomicU64,
     /// GetTickCount64() of the consumer's last frame request.
     pub consumer_heartbeat_ms: AtomicU64,
+    /// Samples the consumer has delivered to camera apps (for the FPS readout).
+    pub consumer_frames: AtomicU64,
 }
 const _: () = assert!(size_of::<Header>() <= HEADER_SIZE);
 
@@ -156,20 +204,22 @@ impl SharedFrames {
         unsafe { (self.view.Value as *mut u8).add(HEADER_SIZE) }
     }
 
-    /// Producer: publish one NV12 frame.
-    pub fn publish(&self, nv12: &[u8]) {
-        assert_eq!(nv12.len(), FRAME_LEN);
+    /// Producer: publish one NV12 frame in `mode`.
+    pub fn publish(&self, mode: Mode, nv12: &[u8]) {
+        let len = mode.frame_len();
+        assert!(nv12.len() == len && len <= MAX_FRAME_LEN);
         let h = self.header();
-        h.width.store(WIDTH, Ordering::Relaxed);
-        h.height.store(HEIGHT, Ordering::Relaxed);
-        h.fourcc.store(FOURCC_NV12, Ordering::Relaxed);
-        h.frame_len.store(FRAME_LEN as u32, Ordering::Relaxed);
-        h.version.store(VERSION, Ordering::Relaxed);
-        h.magic.store(MAGIC, Ordering::Relaxed);
-        let s = h.seq.load(Ordering::Relaxed) | 1; // odd: writing
+        let s = h.seq.load(Ordering::Relaxed) | 1; // odd: writing (covers the mode fields too)
         h.seq.store(s, Ordering::Relaxed);
         fence(Ordering::Release);
-        unsafe { std::ptr::copy_nonoverlapping(nv12.as_ptr(), self.data(), FRAME_LEN) };
+        h.width.store(mode.width, Ordering::Relaxed);
+        h.height.store(mode.height, Ordering::Relaxed);
+        h.fps.store(mode.fps, Ordering::Relaxed);
+        h.fourcc.store(FOURCC_NV12, Ordering::Relaxed);
+        h.frame_len.store(len as u32, Ordering::Relaxed);
+        h.version.store(VERSION, Ordering::Relaxed);
+        h.magic.store(MAGIC, Ordering::Relaxed);
+        unsafe { std::ptr::copy_nonoverlapping(nv12.as_ptr(), self.data(), len) };
         h.seq.store(s + 1, Ordering::Release);
         self.heartbeat();
     }
@@ -179,21 +229,31 @@ impl SharedFrames {
         self.header().producer_heartbeat_ms.store(now_ms(), Ordering::Release);
     }
 
+    /// Producer: samples the camera has delivered so far.
+    pub fn consumer_frames(&self) -> u64 {
+        self.header().consumer_frames.load(Ordering::Relaxed)
+    }
+
+    /// Consumer: one more sample went out to a camera app.
+    pub fn count_frame(&self) {
+        self.header().consumer_frames.fetch_add(1, Ordering::Relaxed);
+    }
+
     pub fn consumer_alive(&self) -> bool {
         now_ms().saturating_sub(self.header().consumer_heartbeat_ms.load(Ordering::Acquire)) < STALE_MS
     }
 
-    /// Consumer: copy the latest frame into `out` if it is newer than `last_seq`.
-    pub fn read(&self, last_seq: u64, out: &mut [u8]) -> Read {
+    /// Consumer: copy the latest frame into `out` if it is newer than `last_seq` and in `mode`
+    /// (the mode this camera session negotiated; a frame in any other mode is `Invalid`).
+    pub fn read(&self, mode: Mode, last_seq: u64, out: &mut [u8]) -> Read {
+        let len = mode.frame_len();
         let h = self.header();
         h.consumer_heartbeat_ms.store(now_ms(), Ordering::Release);
         if h.magic.load(Ordering::Acquire) != MAGIC
             || h.version.load(Ordering::Relaxed) != VERSION
-            || h.width.load(Ordering::Relaxed) != WIDTH
-            || h.height.load(Ordering::Relaxed) != HEIGHT
             || h.fourcc.load(Ordering::Relaxed) != FOURCC_NV12
-            || h.frame_len.load(Ordering::Relaxed) as usize != FRAME_LEN
-            || out.len() != FRAME_LEN
+            || out.len() != len
+            || len > MAX_FRAME_LEN
         {
             return if h.magic.load(Ordering::Relaxed) == 0 { Read::NoProducer } else { Read::Invalid };
         }
@@ -209,11 +269,18 @@ impl SharedFrames {
             if s1 == last_seq {
                 return Read::Unchanged;
             }
+            let theirs = Mode {
+                width: h.width.load(Ordering::Relaxed),
+                height: h.height.load(Ordering::Relaxed),
+                fps: h.fps.load(Ordering::Relaxed),
+            };
             // Seqlock read: may observe a concurrent write, which the seq re-check discards.
-            unsafe { std::ptr::copy_nonoverlapping(self.data(), out.as_mut_ptr(), FRAME_LEN) };
+            if theirs == mode {
+                unsafe { std::ptr::copy_nonoverlapping(self.data(), out.as_mut_ptr(), len) };
+            }
             fence(Ordering::Acquire);
             if h.seq.load(Ordering::Relaxed) == s1 {
-                return Read::New(s1);
+                return if theirs == mode { Read::New(s1) } else { Read::Invalid };
             }
         }
         Read::Unchanged // writer kept us busy; keep showing the previous frame
@@ -272,18 +339,37 @@ mod tests {
     fn publish_read_roundtrip() {
         // Local namespace + test-only name so this never touches a real camera mapping.
         let consumer = SharedFrames::create_named("Local\\RustVirtualCameraFramesTest").unwrap();
-        let mut out = vec![0u8; FRAME_LEN];
-        assert_eq!(consumer.read(0, &mut out), Read::NoProducer);
+        let mode = Mode::DEFAULT;
+        let mut out = vec![0u8; mode.frame_len()];
+        assert_eq!(consumer.read(mode, 0, &mut out), Read::NoProducer);
 
         let producer = SharedFrames::open_named("Local\\RustVirtualCameraFramesTest").unwrap();
-        let frame: Vec<u8> = (0..FRAME_LEN).map(|i| (i % 251) as u8).collect();
-        producer.publish(&frame);
-        let Read::New(seq) = consumer.read(0, &mut out) else { panic!("expected a frame") };
+        let frame: Vec<u8> = (0..mode.frame_len()).map(|i| (i % 251) as u8).collect();
+        producer.publish(mode, &frame);
+        let Read::New(seq) = consumer.read(mode, 0, &mut out) else { panic!("expected a frame") };
         assert_eq!(out, frame);
-        assert_eq!(consumer.read(seq, &mut out), Read::Unchanged);
+        assert_eq!(consumer.read(mode, seq, &mut out), Read::Unchanged);
         assert!(producer.consumer_alive());
+        consumer.count_frame();
+        assert_eq!(producer.consumer_frames(), 1);
+
+        // A producer in another mode (e.g. changed while this camera session runs) is rejected.
+        let big = Mode { width: 1920, height: 1080, fps: 60 };
+        producer.publish(big, &vec![7u8; big.frame_len()]);
+        assert_eq!(consumer.read(mode, seq, &mut out), Read::Invalid);
+        let mut big_out = vec![0u8; big.frame_len()];
+        assert!(matches!(consumer.read(big, 0, &mut big_out), Read::New(_)));
 
         consumer.header().producer_heartbeat_ms.store(0, Ordering::Release);
-        assert_eq!(consumer.read(seq, &mut out), Read::NoProducer);
+        assert_eq!(consumer.read(big, seq, &mut big_out), Read::NoProducer);
+    }
+
+    #[test]
+    fn mode_pack_roundtrip_and_fallback() {
+        for m in MODES {
+            assert_eq!(Mode::unpack(m.pack()), m);
+        }
+        assert_eq!(Mode::unpack(0), Mode::DEFAULT);
+        assert_eq!(Mode::unpack(Mode { width: 640, height: 480, fps: 30 }.pack()), Mode::DEFAULT);
     }
 }
