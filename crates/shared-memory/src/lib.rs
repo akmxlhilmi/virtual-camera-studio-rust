@@ -27,7 +27,47 @@ use windows::{
 /// COM class of the camera media source (the DLL) and the id passed to MFCreateVirtualCamera.
 pub const CLSID: GUID = GUID::from_u128(0xB2115BE6_510B_4E68_938E_0B086B79D8C8);
 pub const CLSID_STR: &str = "{B2115BE6-510B-4E68-938E-0B086B79D8C8}";
-pub const CAMERA_NAME: &str = "Rust Virtual Camera";
+pub const CAMERA_NAME: &str = "HD Webcam";
+
+/// One camera identity: the friendly name plus the USB ids behind its registry entry.
+/// Chrome hashes the device's symbolic link into `deviceId` and groups by label, so a new
+/// identity is what makes the browser see "a completely different device".
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct CameraIdentity {
+    pub name: String,
+    pub vid: String,
+    pub pid: String,
+}
+
+impl CameraIdentity {
+    /// The `N`th identity of the rotation: 0 is the stock one (`HD Webcam`, VID 1BCF /
+    /// PID 2C26), then `HD Webcam 2`, `HD Webcam 3`, ... each with its own USB id.
+    pub fn nth(n: u32) -> CameraIdentity {
+        let name = if n == 0 { CAMERA_NAME.to_string() } else { format!("{CAMERA_NAME} {}", n + 1) };
+        let pid = u32::from_str_radix(CAMERA_USB_PID, 16).unwrap_or(0x2C26) + n;
+        CameraIdentity { name, vid: CAMERA_USB_VID.to_string(), pid: format!("{pid:04X}") }
+    }
+
+    /// The registry device path shown for this identity (`\\?\usb#vid_…&pid_…#…`).
+    pub fn device_path(&self) -> String {
+        format!("\\\\?\\usb#vid_{}&pid_{}#6&1a2b3c4d&0&2", self.vid.to_lowercase(), self.pid.to_lowercase())
+    }
+
+    /// Model string registered for this identity; cycles so Device Manager shows variety.
+    pub fn model(&self) -> &'static str {
+        let n = u32::from_str_radix(&self.pid, 16).unwrap_or(0).saturating_sub(0x2C26) as usize;
+        CAMERA_MODELS[n % CAMERA_MODELS.len()]
+    }
+}
+
+/// Registry identity the camera registers under, so the device looks like ordinary
+/// hardware-backed webcam rather than a bare COM class.
+pub const CAMERA_VENDOR: &str = "Generic";
+pub const CAMERA_MODEL: &str = "USB2.0 HD UVC WebCam";
+pub const CAMERA_USB_VID: &str = "1BCF";
+pub const CAMERA_USB_PID: &str = "2C26";
+/// Model strings the identity rotation cycles through.
+pub const CAMERA_MODELS: [&str; 3] = [CAMERA_MODEL, "USB Video Device", "Integrated Camera"];
 
 /// Output format negotiated with the camera consumer; fixed for a camera session.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -66,11 +106,16 @@ impl Default for Mode {
     }
 }
 
-pub const MODES: [Mode; 4] = [
+pub const MODES: [Mode; 8] = [
+    // 480p first: WebRTC sites (ome.tv) commonly request 640x480.
+    Mode { width: 640, height: 480, fps: 30 },
+    Mode { width: 640, height: 480, fps: 15 },
     Mode { width: 1280, height: 720, fps: 30 },
     Mode { width: 1280, height: 720, fps: 60 },
     Mode { width: 1920, height: 1080, fps: 30 },
     Mode { width: 1920, height: 1080, fps: 60 },
+    Mode { width: 320, height: 240, fps: 30 },
+    Mode { width: 320, height: 240, fps: 15 },
 ];
 pub const MAX_FRAME_LEN: usize = 1920 * 1080 * 3 / 2;
 
@@ -365,11 +410,27 @@ mod tests {
     }
 
     #[test]
+    fn camera_identity_rotates() {
+        let stock = CameraIdentity::nth(0);
+        assert_eq!(stock.name, CAMERA_NAME);
+        assert_eq!((stock.vid.as_str(), stock.pid.as_str()), (CAMERA_USB_VID, CAMERA_USB_PID));
+        assert_eq!(stock.device_path(), format!("\\\\?\\usb#vid_{}&pid_{}#6&1a2b3c4d&0&2", CAMERA_USB_VID.to_lowercase(), CAMERA_USB_PID.to_lowercase()));
+        let next = CameraIdentity::nth(1);
+        assert_ne!(next.name, stock.name, "each reset changes the name Chrome groups by");
+        assert_ne!(next.pid, stock.pid, "and the USB id behind the device path");
+        assert_eq!(next.name, format!("{CAMERA_NAME} 2"));
+        assert_ne!(CameraIdentity::nth(2).name, next.name);
+        assert_eq!(CameraIdentity::nth(3).model(), CAMERA_MODELS[0], "models cycle");
+    }
+
+    #[test]
     fn mode_pack_roundtrip_and_fallback() {
         for m in MODES {
             assert_eq!(Mode::unpack(m.pack()), m);
         }
         assert_eq!(Mode::unpack(0), Mode::DEFAULT);
-        assert_eq!(Mode::unpack(Mode { width: 640, height: 480, fps: 30 }.pack()), Mode::DEFAULT);
+        let m = Mode { width: 640, height: 480, fps: 30 };
+        assert_eq!(Mode::unpack(m.pack()), m, "480p is a supported camera mode");
+        assert_eq!(Mode::unpack(Mode { width: 800, height: 600, fps: 30 }.pack()), Mode::DEFAULT);
     }
 }

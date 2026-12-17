@@ -41,6 +41,10 @@ pub enum EngineCommand {
     StartCamera,
     StopCamera,
     ToggleCamera,
+    /// Restart the camera under the next identity (new name), so apps see a new device.
+    ResetCamera,
+    /// Start the identity rotation at this index (restored from the saved profile).
+    SetCameraIdentity(u32),
     Shutdown,
 }
 
@@ -65,6 +69,10 @@ pub struct Status {
     /// The engine thread panicked; create a new Engine to recover.
     pub crashed: bool,
     pub camera: CameraState,
+    /// Friendly name of the camera identity in use (rotates on reset).
+    pub camera_name: String,
+    /// Position in the identity rotation (persisted by the app).
+    pub camera_identity: u32,
     /// The camera source DLL is currently pulling frames (some app has the camera open).
     pub camera_in_use: bool,
 }
@@ -223,7 +231,11 @@ impl Player {
             }
             EngineCommand::Seek(pos) => self.seek(pos),
             // Handled by the run loop, which owns the camera.
-            EngineCommand::StartCamera | EngineCommand::StopCamera | EngineCommand::ToggleCamera => {}
+            EngineCommand::StartCamera
+            | EngineCommand::StopCamera
+            | EngineCommand::ToggleCamera
+            | EngineCommand::ResetCamera
+            | EngineCommand::SetCameraIdentity(_) => {}
             EngineCommand::Shutdown => return false,
         }
         true
@@ -535,6 +547,8 @@ fn run(rx: Receiver<EngineCommand>, frame: Arc<Mutex<OutputFrame>>, status: Arc<
                 EngineCommand::StopCamera => camera.stop(),
                 EngineCommand::ToggleCamera if camera.is_running() => camera.stop(),
                 EngineCommand::ToggleCamera => camera.start(p.mode),
+                EngineCommand::ResetCamera => camera.reset(p.mode),
+                EngineCommand::SetCameraIdentity(n) => camera.set_identity(n),
                 EngineCommand::SetOutputMode(m) if m != p.mode && m.is_supported() => {
                     p.handle(EngineCommand::SetOutputMode(m));
                     nv12 = vec![0u8; m.frame_len()];
@@ -626,6 +640,8 @@ fn run(rx: Receiver<EngineCommand>, frame: Arc<Mutex<OutputFrame>>, status: Arc<
             error: p.error.clone(),
             crashed: false,
             camera: camera.state(),
+            camera_name: camera.identity().name,
+            camera_identity: camera.identity_index(),
             camera_in_use: shared.as_ref().is_some_and(|s| s.consumer_alive()),
         };
     }

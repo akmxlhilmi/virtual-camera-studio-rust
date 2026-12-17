@@ -25,13 +25,42 @@ frame, well inside the 16.7 ms a 60 FPS frame allows.
 | Windows Camera | Works: live switching, 720p30 |
 | `capture_probe` (Media Foundation source reader, like most apps) | 720p30 (30.0 FPS) and 1080p60 (60.0 FPS), monotonic timestamps |
 
-Not yet tested: browsers (getUserMedia), Zoom, Teams, Discord, OBS. They use the same Frame
-Server path, so they are expected to work; report the app and `camera.log` if one does not.
+Not yet tested: Zoom, Teams, Discord, OBS. They use the same Frame Server path, so they are
+expected to work; report the app and `camera.log` if one does not.
+
+### Browsers (Chrome / Edge, WebRTC)
+
+Chrome captures through Media Foundation on Windows. It accepts NV12, I420, YUY2 and YV12 from
+the camera, but WebRTC pipelines prefer I420, so the camera offers all four and converts from
+its internal NV12. `camera.log` records the subtype the page selected ("consumer selected ...")
+and every power-of-two sample count, which is the first thing to check when a site shows no
+picture.
+
+Sites can reject a camera for reasons outside the driver: a virtual-camera policy (ome.tv's
+rules prohibit webcam emulators), missing 480p modes, or a device label they filter. The
+camera therefore advertises 640x480/320x240 at 15/30 FPS besides 720p/1080p, and registers
+under a hardware-style identity ("HD Webcam", Generic USB device with VID/PID).
+
+## Reset camera
+
+`Reset camera` (button, tray menu, or the `Reset camera` shortcut, default Ctrl+Alt+D) moves
+to the next identity: "HD Webcam", then "HD Webcam 2", "HD Webcam 3", ... If the camera is
+running it restarts under the new name; if it is off, the next start uses it. Apps reopened
+after a reset see a different device. The position is saved in the profile, so a restart of
+the studio keeps it.
+
+Chrome derives `deviceId` from the camera's symbolic link
+(`\\?\swd#vcamdevapi#<hash>#{e5323777-...}\{fcebba03-...}`), which comes from the camera name,
+and it groups by label. Verified in Chromium: after a reset `enumerateDevices` reports
+`HD Webcam 2 (Windows Virtual Camera)` with a new `deviceId`, and `getUserMedia` still
+returns 1280x720@30. No administrator reinstall is needed per reset: the session camera
+accepts any name, and the source class stays registered.
 
 ## Limitations
 
-- One format per camera session: NV12 at the selected mode. Apps that require MJPEG or RGB
-  will not see a usable format.
+- One mode per camera session: the selected resolution and FPS, converted to whichever of
+  NV12/I420/YUY2/YV12 the consumer selects. Apps that require MJPEG or RGB will not see a
+  usable format.
 - The camera exists only while the studio runs (session lifetime). Apps must reopen it after
   a restart of the studio or a change of output format.
 - When the studio is not sending frames, the camera shows a dark idle pattern with a moving bar.

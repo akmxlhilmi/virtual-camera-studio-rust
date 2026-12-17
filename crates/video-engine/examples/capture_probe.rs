@@ -1,7 +1,7 @@
-//! Local capture harness: opens "Rust Virtual Camera" like any camera app and checks the stream.
+//! Local capture harness: opens the virtual camera like any camera app and checks the stream.
 //!   cargo run --release -p video-engine --example capture_probe [frames]
-//! Exit code 0 = NV12 frames in a supported mode arrived with monotonic timestamps; the format
-//! and measured FPS are printed so they can be checked against the studio's output setting.
+//! Exit code 0 = frames in a supported mode arrived with monotonic timestamps; the negotiated
+//! format and measured FPS are printed so they can be checked against the studio's output setting.
 
 use std::time::{Duration, Instant};
 use windows::{Win32::Media::MediaFoundation::*, core::Result};
@@ -39,7 +39,7 @@ fn probe(frames: usize) -> Result<()> {
             }
         }
         let Some(dev) = found else {
-            return Err(windows::core::Error::new(windows::Win32::Foundation::E_FAIL, "Rust Virtual Camera not found (is the app's camera started?)"));
+            return Err(windows::core::Error::new(windows::Win32::Foundation::E_FAIL, "virtual camera not found (is the app's camera started?)"));
         };
 
         let source: IMFMediaSource = dev.ActivateObject()?;
@@ -50,9 +50,10 @@ fn probe(frames: usize) -> Result<()> {
         let subtype = mt.GetGUID(&MF_MT_SUBTYPE)?;
         let (w, h) = ((size >> 32) as usize, size as u32 as usize);
         let rate = mt.GetUINT64(&MF_MT_FRAME_RATE)?;
-        println!("format: {w}x{h} @ {}/{} fps, NV12: {}", rate >> 32, rate as u32, subtype == MFVideoFormat_NV12);
+        let yuv = [MFVideoFormat_NV12, MFVideoFormat_I420, MFVideoFormat_YUY2, MFVideoFormat_YV12].contains(&subtype);
+        println!("format: {w}x{h} @ {}/{} fps, YUV 4:2:0/4:2:2: {yuv}", rate >> 32, rate as u32);
         let mode = video_engine::Mode { width: w as u32, height: h as u32, fps: ((rate >> 32) / (rate as u32).max(1) as u64) as u32 };
-        if subtype != MFVideoFormat_NV12 || !mode.is_supported() {
+        if !yuv || !mode.is_supported() {
             return Err(windows::core::Error::new(windows::Win32::Foundation::E_FAIL, format!("unexpected format {mode:?}")));
         }
 

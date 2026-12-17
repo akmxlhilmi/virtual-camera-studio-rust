@@ -143,10 +143,10 @@ Additional controls: pause, resume, restart, seek, playback speed, mirror, rotat
 
 | Setting | Initial default | Future options |
 | --- | --- | --- |
-| Resolution | 1280 × 720 | 1920 × 1080, 3840 × 2160 |
-| Frame rate | 30 FPS | 24, 60 FPS |
-| Pixel format | NV12 | RGB32 or other negotiated formats |
-| Friendly name | Rust Virtual Camera | User-configurable subject to Windows rules |
+| Resolution | 1280 × 720 | 1920 × 1080, 640 × 480, 320 × 240, 3840 × 2160 |
+| Frame rate | 30 FPS | 15, 60 FPS |
+| Pixel format | NV12 (converted on request) | I420, YUY2, YV12; RGB32 future |
+| Friendly name | HD Webcam | User-configurable subject to Windows rules |
 | Output fit | Preserve aspect ratio, letterbox | Crop/fill, stretch |
 | No video available | Explicit idle slate | Configurable fallback image |
 

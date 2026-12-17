@@ -15,6 +15,7 @@ pub struct GlobalKeys {
     pub pause: String,
     pub restart: String,
     pub camera: String,
+    pub reset_camera: String,
 }
 
 impl Default for GlobalKeys {
@@ -25,6 +26,7 @@ impl Default for GlobalKeys {
             pause: "Ctrl+Alt+P".into(),
             restart: "Ctrl+Alt+R".into(),
             camera: "Ctrl+Alt+S".into(),
+            reset_camera: "Ctrl+Alt+D".into(),
         }
     }
 }
@@ -36,6 +38,8 @@ pub struct CameraSettings {
     pub width: u32,
     pub height: u32,
     pub fps: u32,
+    /// Position in the camera identity rotation, so a reset survives a restart.
+    pub identity: u32,
 }
 
 impl Default for CameraSettings {
@@ -46,7 +50,7 @@ impl Default for CameraSettings {
 
 impl From<Mode> for CameraSettings {
     fn from(m: Mode) -> Self {
-        Self { width: m.width, height: m.height, fps: m.fps }
+        Self { width: m.width, height: m.height, fps: m.fps, identity: 0 }
     }
 }
 
@@ -149,7 +153,8 @@ mod tests {
         assert_eq!((p.scenes[0].speed, p.scenes[1].speed), (1.0, 2.0));
         assert_eq!(p.transition.kind, video_engine::TransitionKind::Crossfade);
         assert_eq!(p.camera.mode(), Mode { width: 1280, height: 720, fps: 60 }, "missing fields keep defaults");
-        assert_eq!(CameraSettings { width: 640, height: 480, fps: 30 }.mode(), Mode::DEFAULT);
+        assert_eq!(CameraSettings { width: 640, height: 480, fps: 30, identity: 0 }.mode(), Mode { width: 640, height: 480, fps: 30 });
+        assert_eq!(CameraSettings { width: 800, height: 600, fps: 30, identity: 0 }.mode(), Mode::DEFAULT);
 
         save(&path, &p).unwrap();
         let (p2, _) = load(&path);

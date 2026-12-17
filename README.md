@@ -1,6 +1,6 @@
 # Rust Virtual Camera Studio
 
-Plays prerecorded videos into a native Windows 11 virtual camera ("Rust Virtual Camera"),
+Plays prerecorded videos into a native Windows 11 virtual camera ("HD Webcam"),
 switching scenes with global hotkeys without disconnecting the camera.
 Design: [rust-virtual-camera-studio.md](rust-virtual-camera-studio.md).
 Support notes and limitations: [docs/notes.md](docs/notes.md).
@@ -31,14 +31,14 @@ Close the studio before reinstalling: it keeps the camera DLL loaded while the c
 
 ## Use
 
-1. **+ Add Videos**, then **Start Camera** (or Ctrl+Alt+S). Pick "Rust Virtual Camera" in any app.
+1. **+ Add Videos**, then **Start Camera** (or Ctrl+Alt+S). Pick "HD Webcam" in any app.
 2. Switch scenes with their hotkeys (Ctrl+Alt+1..9 by default), Ctrl+Alt+Arrow for next/previous,
    or the Activate buttons. Hotkeys work while the studio is minimized or in the tray.
 3. Per scene: on switch Restart / Resume / Continuous; at end Loop / Hold / Return to default /
    Play next; under "Picture & speed": mirror, rotate, crop, fit (letterbox, fill, stretch), speed.
 4. Scene transition: Instant or Crossfade (100-1000 ms).
-5. Output format: 720p or 1080p at 30 or 60 FPS. Changing it restarts the camera; apps using
-   it must reopen it.
+5. Output format: 1080p, 720p, 480p or 240p at 15-60 FPS. Changing it restarts the camera;
+   apps using it must reopen it. Consumers can ask for NV12, I420, YUY2 or YV12.
 
 The camera exists while the studio runs and is removed when it exits.
 

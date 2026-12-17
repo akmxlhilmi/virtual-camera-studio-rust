@@ -1,5 +1,7 @@
-//! The single NV12 video stream, in the mode the app asked for (720p/1080p, 30/60 FPS). Pulls
-//! the latest frame from shared memory on every RequestSample; shows an animated idle pattern when the desktop app is not producing.
+//! The single video stream, in the mode the app asked for (320x240 up to 1080p, 15-60 FPS).
+//! Advertises NV12, I420, YUY2 and YV12 and converts to whichever one the consumer selects.
+//! Pulls the latest frame from shared memory on every RequestSample; shows an animated idle
+//! pattern when the desktop app is not producing.
 
 use shared_memory::{Mode, Read, SharedFrames};
 use std::{
@@ -82,7 +84,13 @@ struct Inner {
     queue: Option<IMFMediaEventQueue>,
     attrs: IMFAttributes,
     sd: Option<IMFStreamDescriptor>,
+    /// The type the consumer selected; frames are converted to its subtype.
     media_type: IMFMediaType,
+    /// Subtype the media type above was built for; re-checked every RequestSample.
+    subtype: GUID,
+    samples: u64,
+    /// Reused conversion buffer for non-NV12 output.
+    scratch: Vec<u8>,
     allocator: Option<IMFVideoSampleAllocator>,
     allocator_ready: bool,
     state: MF_STREAM_STATE,
@@ -117,11 +125,15 @@ unsafe fn set_stream_attrs(a: &IMFAttributes) -> Result<()> {
     }
 }
 
-pub fn nv12_media_type(m: Mode) -> Result<IMFMediaType> {
+/// Subtypes offered to consumers, in preference order. WebRTC stacks pick I420 or YUY2
+/// when they are available and fall back to NV12 otherwise.
+pub const SUBTYPES: [GUID; 4] = [MFVideoFormat_NV12, MFVideoFormat_I420, MFVideoFormat_YUY2, MFVideoFormat_YV12];
+
+pub fn media_type(m: Mode, subtype: &GUID) -> Result<IMFMediaType> {
     unsafe {
         let mt = MFCreateMediaType()?;
         mt.SetGUID(&MF_MT_MAJOR_TYPE, &MFMediaType_Video)?;
-        mt.SetGUID(&MF_MT_SUBTYPE, &MFVideoFormat_NV12)?;
+        mt.SetGUID(&MF_MT_SUBTYPE, subtype)?;
         mt.SetUINT32(&MF_MT_INTERLACE_MODE, MFVideoInterlace_Progressive.0 as u32)?;
         mt.SetUINT32(&MF_MT_ALL_SAMPLES_INDEPENDENT, 1)?;
         mt.SetUINT64(&MF_MT_FRAME_SIZE, ((m.width as u64) << 32) | m.height as u64)?;
@@ -132,16 +144,25 @@ pub fn nv12_media_type(m: Mode) -> Result<IMFMediaType> {
     }
 }
 
+pub fn nv12_media_type(m: Mode) -> Result<IMFMediaType> {
+    media_type(m, &MFVideoFormat_NV12)
+}
+
 impl Stream {
     pub fn create(parent: IMFMediaSource, mode: Mode) -> Result<ComObject<Stream>> {
         unsafe {
-            let media_type = nv12_media_type(mode)?;
+            let current = nv12_media_type(mode)?;
+            // All supported subtypes are offered; the handler's current type starts as NV12.
+            let mut types = Vec::with_capacity(SUBTYPES.len());
+            for st in SUBTYPES {
+                types.push(Some(media_type(mode, &st)?));
+            }
             let mut attrs = None;
             MFCreateAttributes(&mut attrs, 4)?;
             let attrs = attrs.unwrap();
             set_stream_attrs(&attrs)?;
-            let sd = MFCreateStreamDescriptor(0, &[Some(media_type.clone())])?;
-            sd.GetMediaTypeHandler()?.SetCurrentMediaType(&media_type)?;
+            let sd = MFCreateStreamDescriptor(0, &types)?;
+            sd.GetMediaTypeHandler()?.SetCurrentMediaType(&current)?;
             set_stream_attrs(&sd)?;
             Ok(ComObject::new(Stream {
                 next_due: Mutex::new(Instant::now()),
@@ -152,7 +173,10 @@ impl Stream {
                     queue: Some(MFCreateEventQueue()?),
                     attrs,
                     sd: Some(sd),
-                    media_type,
+                    media_type: current,
+                    subtype: MFVideoFormat_NV12,
+                    samples: 0,
+                    scratch: Vec::new(),
                     allocator: None,
                     allocator_ready: false,
                     state: MF_STREAM_STATE_STOPPED,
@@ -196,6 +220,7 @@ impl Stream {
         if i.shutdown {
             return Err(MF_E_SHUTDOWN.into());
         }
+        let subtype_name = subtype_name(&i.subtype);
         unsafe {
             if i.allocator.is_none() {
                 // Frame Server normally provides one (SetDefaultAllocator); fall back to our own.
@@ -207,6 +232,8 @@ impl Stream {
             if !i.allocator_ready {
                 i.allocator.as_ref().unwrap().InitializeSampleAllocator(10, &i.media_type)?;
                 i.allocator_ready = true;
+                let m = i.feed.mode;
+                crate::log(format!("stream started: {subtype_name} {}x{} @ {} fps", m.width, m.height, m.fps));
             }
             if send_event && let Some(q) = &i.queue {
                 q.QueueEventParamVar(MEStreamStarted.0 as u32, &GUID::zeroed(), S_OK, std::ptr::null())?;
@@ -246,6 +273,66 @@ impl Stream_Impl {
     }
 }
 
+pub fn subtype_name(st: &GUID) -> &'static str {
+    if *st == MFVideoFormat_NV12 {
+        "NV12"
+    } else if *st == MFVideoFormat_I420 {
+        "I420"
+    } else if *st == MFVideoFormat_YUY2 {
+        "YUY2"
+    } else if *st == MFVideoFormat_YV12 {
+        "YV12"
+    } else {
+        "unknown"
+    }
+}
+
+/// Packed length of one frame in the given subtype.
+pub fn frame_len(m: Mode, subtype: &GUID) -> usize {
+    if *subtype == MFVideoFormat_YUY2 { m.width as usize * m.height as usize * 2 } else { m.frame_len() }
+}
+
+/// NV12 -> planar 4:2:0 (I420, or YV12 when `swap`), written packed into `dst`.
+pub fn nv12_to_planar(src: &[u8], mode: Mode, dst: &mut [u8], swap: bool) {
+    let (w, h) = (mode.width as usize, mode.height as usize);
+    let (half_w, half_h) = (w / 2, h / 2);
+    let (y, uv) = src.split_at(w * h);
+    let (y_out, chroma) = dst.split_at_mut(w * h);
+    y_out.copy_from_slice(y);
+    let (first, second) = chroma.split_at_mut(half_w * half_h);
+    let (u_out, v_out) = if swap { (second, first) } else { (first, second) };
+    for (r, row) in uv.chunks_exact(w).take(half_h).enumerate() {
+        for i in 0..half_w {
+            u_out[r * half_w + i] = row[2 * i];
+            v_out[r * half_w + i] = row[2 * i + 1];
+        }
+    }
+}
+
+/// NV12 -> packed 4:2:2 (YUY2), written packed into `dst`; chroma rows are duplicated.
+pub fn nv12_to_yuy2(src: &[u8], mode: Mode, dst: &mut [u8]) {
+    let (w, h) = (mode.width as usize, mode.height as usize);
+    let (y, uv) = src.split_at(w * h);
+    for row in 0..h {
+        let y_row = &y[row * w..(row + 1) * w];
+        let uv_row = &uv[(row / 2) * w..(row / 2 + 1) * w];
+        let out = &mut dst[row * w * 2..(row + 1) * w * 2];
+        for i in 0..w / 2 {
+            out[4 * i] = y_row[2 * i];
+            out[4 * i + 1] = uv_row[2 * i];
+            out[4 * i + 2] = y_row[2 * i + 1];
+            out[4 * i + 3] = uv_row[2 * i + 1];
+        }
+    }
+}
+
+/// Copy one row of `row_bytes` `rows` times from packed `src` into a (possibly padded) buffer.
+unsafe fn copy_rows(src: &[u8], dst: *mut u8, pitch: usize, rows: usize, row_bytes: usize) {
+    for r in 0..rows {
+        unsafe { std::ptr::copy_nonoverlapping(src.as_ptr().add(r * row_bytes), dst.add(r * pitch), row_bytes) };
+    }
+}
+
 /// Copy a packed NV12 frame into a (possibly padded) locked MF buffer.
 unsafe fn write_nv12(src: &[u8], mode: Mode, scan0: *mut u8, pitch: i32, start: *mut u8, len: u32) -> Result<()> {
     let (w, h) = (mode.width as usize, mode.height as usize);
@@ -258,6 +345,29 @@ unsafe fn write_nv12(src: &[u8], mode: Mode, scan0: *mut u8, pitch: i32, start: 
         // Y rows, then the interleaved UV rows directly after (NV12 layout).
         unsafe { std::ptr::copy_nonoverlapping(src.as_ptr().add(row * w), scan0.offset(row as isize * pitch), w) };
     }
+    Ok(())
+}
+
+/// Copy a packed frame of the negotiated subtype into a (possibly padded) locked MF buffer.
+unsafe fn write_frame(src: &[u8], mode: Mode, subtype: &GUID, scan0: *mut u8, pitch: i32, start: *mut u8, len: u32, scratch: &mut Vec<u8>) -> Result<()> {
+    if *subtype == MFVideoFormat_NV12 {
+        return unsafe { write_nv12(src, mode, scan0, pitch, start, len) };
+    }
+    let (w, h) = (mode.width as usize, mode.height as usize);
+    let pitch = pitch as usize;
+    let len = len as usize;
+    let offset = scan0 as usize - start as usize;
+    scratch.resize(frame_len(mode, subtype), 0);
+    if *subtype == MFVideoFormat_YUY2 {
+        nv12_to_yuy2(src, mode, scratch);
+    } else {
+        nv12_to_planar(src, mode, scratch, *subtype == MFVideoFormat_YV12);
+    }
+    let (rows, row_bytes) = if *subtype == MFVideoFormat_YUY2 { (h, w * 2) } else { (h * 3 / 2, w) };
+    if pitch < row_bytes || offset + pitch * rows > len {
+        return Err(MF_E_BUFFERTOOSMALL.into());
+    }
+    unsafe { copy_rows(scratch, scan0, pitch, rows, row_bytes) };
     Ok(())
 }
 
@@ -298,6 +408,24 @@ impl IMFMediaStream_Impl for Stream_Impl {
         if i.state != MF_STREAM_STATE_RUNNING {
             return Err(MF_E_INVALIDREQUEST.into());
         }
+        // The consumer may select a different subtype after the stream started; follow it.
+        unsafe {
+            if let Some(sd) = &i.sd
+                && let Ok(st) = sd.GetMediaTypeHandler().and_then(|h| h.GetCurrentMediaType()).and_then(|t| t.GetGUID(&MF_MT_SUBTYPE))
+                && st != i.subtype
+            {
+                i.subtype = st;
+                i.media_type = media_type(self.mode, &st)?;
+                if let Some(a) = &i.allocator {
+                    a.UninitializeSampleAllocator()?;
+                }
+                i.allocator_ready = false;
+                crate::log(format!("consumer selected {}", subtype_name(&st)));
+            }
+        }
+        if i.allocator.is_none() || !i.allocator_ready {
+            Stream::run(&mut i, false)?;
+        }
         unsafe {
             let sample = i.allocator.as_ref().ok_or(windows::core::Error::from(MF_E_NOT_INITIALIZED))?.AllocateSample()?;
             let media_buffer = sample.GetBufferByIndex(0)?;
@@ -305,9 +433,18 @@ impl IMFMediaStream_Impl for Stream_Impl {
             let (mut scan0, mut pitch, mut start, mut len) = (std::ptr::null_mut(), 0i32, std::ptr::null_mut(), 0u32);
             buffer.Lock2DSize(MF2DBuffer_LockFlags_Write, &mut scan0, &mut pitch, &mut start, &mut len)?;
             let mode = self.mode;
-            let written = write_nv12(i.feed.next(), mode, scan0, pitch, start, len);
+            let Inner { feed, subtype, scratch, .. } = &mut *i;
+            let written = write_frame(feed.next(), mode, subtype, scan0, pitch, start, len, scratch);
             buffer.Unlock2D()?;
-            written?;
+            written.inspect_err(|e| {
+                if i.samples == 0 {
+                    crate::log(format!("first sample failed: {e} ({})", subtype_name(&i.subtype)));
+                }
+            })?;
+            i.samples += 1;
+            if i.samples.is_power_of_two() {
+                crate::log(format!("{} samples delivered ({})", i.samples, subtype_name(&i.subtype)));
+            }
             // Recycled samples keep a stale/zero length otherwise.
             media_buffer.SetCurrentLength(buffer.GetContiguousLength()?)?;
             sample.SetSampleTime(MFGetSystemTime())?;
@@ -381,6 +518,52 @@ mod tests {
         let late = t0 + Duration::from_secs(5);
         assert_eq!(pace(&mut next, late, FRAME_INTERVAL), Duration::ZERO);
         assert_eq!(pace(&mut next, late, FRAME_INTERVAL), FRAME_INTERVAL);
+    }
+
+    #[test]
+    fn nv12_converts_to_i420_yv12_and_yuy2() {
+        let m = Mode { width: 4, height: 4, fps: 30 };
+        // Y = 16.., UV = alternating U/V pairs 100,110 / 120,130 ...
+        let mut src = vec![0u8; m.frame_len()];
+        for (i, v) in src.iter_mut().enumerate() {
+            *v = if i < 16 { i as u8 } else { 100 + (i - 16) as u8 };
+        }
+        let mut i420 = vec![0u8; m.frame_len()];
+        nv12_to_planar(&src, m, &mut i420, false);
+        assert_eq!(&i420[..16], &src[..16], "luma is copied");
+        assert_eq!(&i420[16..20], &[100, 102, 104, 106], "U plane gathers even bytes");
+        assert_eq!(&i420[20..24], &[101, 103, 105, 107], "V plane gathers odd bytes");
+        let mut yv12 = vec![0u8; m.frame_len()];
+        nv12_to_planar(&src, m, &mut yv12, true);
+        assert_eq!(&yv12[16..20], &i420[20..24]);
+        assert_eq!(&yv12[20..24], &i420[16..20]);
+
+        let mut yuy2 = vec![0u8; m.width as usize * m.height as usize * 2];
+        nv12_to_yuy2(&src, m, &mut yuy2);
+        let uv_row = &src[16..20];
+        assert_eq!(&yuy2[..8], &[0, uv_row[0], 1, uv_row[1], 2, uv_row[2], 3, uv_row[3]]);
+        assert_eq!(&yuy2[8..16], &[4, uv_row[0], 5, uv_row[1], 6, uv_row[2], 7, uv_row[3]], "second luma row reuses chroma row 0");
+        assert_eq!(&yuy2[16..24], &[8, 104, 9, 105, 10, 106, 11, 107], "third luma row uses chroma row 1");
+    }
+
+    #[test]
+    fn write_frame_respects_subtype_pitch_and_bounds() {
+        let m = Mode { width: 4, height: 4, fps: 30 };
+        let src = vec![0x7Fu8; m.frame_len()];
+        let pitch = 16usize;
+        let mut dst = vec![0u8; pitch * 6];
+        let p = dst.as_mut_ptr();
+        let mut scratch = Vec::new();
+        // I420: 6 rows of 4 bytes, padded to a 16-byte pitch.
+        unsafe { write_frame(&src, m, &MFVideoFormat_I420, p, pitch as i32, p, dst.len() as u32, &mut scratch).unwrap() };
+        assert_eq!(&dst[..4], &[0x7F; 4]);
+        assert_eq!(&dst[4..pitch], &[0u8; 12], "padding is untouched");
+        assert_eq!(&dst[pitch * 5..pitch * 5 + 4], &[0x7F; 4]);
+        // Too small for YUY2 (needs 8 bytes per row).
+        let mut small = vec![0u8; 8];
+        let q = small.as_mut_ptr();
+        assert!(unsafe { write_frame(&src, m, &MFVideoFormat_YUY2, q, 8, q, small.len() as u32, &mut scratch) }.is_err());
+        assert_eq!(subtype_name(&MFVideoFormat_I420), "I420");
     }
 
     #[test]

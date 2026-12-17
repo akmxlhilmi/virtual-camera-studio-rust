@@ -29,6 +29,8 @@ OutFile "${OUT}"
 InstallDir "$PROGRAMFILES64\RustVirtualCamera"
 RequestExecutionLevel admin
 SetCompressor /SOLID lzma
+!define MUI_ICON "..\assets\icon.ico"
+!define MUI_UNICON "..\assets\icon.ico"
 VIProductVersion "${VERSION}.0"
 VIAddVersionKey "ProductName" "${APP}"
 VIAddVersionKey "ProductVersion" "${VERSION}"
@@ -96,6 +98,7 @@ Section "Install"
   nsExec::Exec 'icacls "$APPDATA\RustVirtualCamera" /grant *S-1-5-19:(OI)(CI)M *S-1-5-32-545:(OI)(CI)M'
 
   CreateShortCut "$SMPROGRAMS\${APP}.lnk" "$INSTDIR\${EXE}"
+  CreateShortCut "$DESKTOP\${APP}.lnk" "$INSTDIR\${EXE}"
 
   WriteUninstaller "$INSTDIR\Uninstall.exe"
   WriteRegStr HKLM "${UNINST_KEY}" "DisplayName" "${APP}"
@@ -122,6 +125,7 @@ Section "Uninstall"
   Delete "$INSTDIR\Uninstall.exe"
   RMDir /REBOOTOK "$INSTDIR"
   Delete "$SMPROGRAMS\${APP}.lnk"
+  Delete "$DESKTOP\${APP}.lnk"
   RMDir /r "$APPDATA\RustVirtualCamera"
   DeleteRegKey HKLM "${UNINST_KEY}"
 

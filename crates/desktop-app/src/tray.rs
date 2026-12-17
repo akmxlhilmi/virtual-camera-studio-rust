@@ -33,21 +33,24 @@ impl Tray {
         let menu = Menu::new();
         let show = MenuItem::new("Show studio", true, None);
         let camera = MenuItem::new("Start / stop camera", true, None);
+        let reset = MenuItem::new("Reset camera", true, None);
         let exit = MenuItem::new("Exit", true, None);
-        menu.append_items(&[&show, &camera, &PredefinedMenuItem::separator(), &exit])?;
+        menu.append_items(&[&show, &camera, &reset, &PredefinedMenuItem::separator(), &exit])?;
         let icon = TrayIconBuilder::new()
             .with_menu(Box::new(menu))
             .with_tooltip(video_engine::CAMERA_NAME)
             .with_icon(icon())
             .build()?;
 
-        let (show_id, camera_id, exit_id) = (show.id().clone(), camera.id().clone(), exit.id().clone());
+        let (show_id, camera_id, reset_id, exit_id) = (show.id().clone(), camera.id().clone(), reset.id().clone(), exit.id().clone());
         let c = ctx.clone();
         MenuEvent::set_event_handler(Some(Arc::new(move |e: MenuEvent| {
             if e.id == show_id {
                 show_window(hwnd, &c);
             } else if e.id == camera_id {
                 let _ = engine.lock().unwrap().send(EngineCommand::ToggleCamera);
+            } else if e.id == reset_id {
+                let _ = engine.lock().unwrap().send(EngineCommand::ResetCamera);
             } else if e.id == exit_id {
                 // ui() sees the flag on the next frame and closes the viewport.
                 exiting.store(true, Ordering::Relaxed);
@@ -79,27 +82,6 @@ fn show_window(hwnd: isize, ctx: &egui::Context) {
     ctx.request_repaint();
 }
 
-/// 32x32 camera glyph: dark body, lens ring, red "live" dot.
 fn icon() -> Icon {
-    const N: i32 = 32;
-    let mut rgba = Vec::with_capacity((N * N * 4) as usize);
-    for y in 0..N {
-        for x in 0..N {
-            let body = (3..29).contains(&x) && (8..26).contains(&y);
-            let d2 = (x - 15) * (x - 15) + (y - 17) * (y - 17);
-            let px = if (x - 24) * (x - 24) + (y - 11) * (y - 11) <= 4 {
-                [230, 40, 40, 255]
-            } else if body && d2 <= 16 {
-                [120, 190, 255, 255]
-            } else if body && d2 <= 36 {
-                [20, 20, 24, 255]
-            } else if body {
-                [70, 80, 95, 255]
-            } else {
-                [0, 0, 0, 0]
-            };
-            rgba.extend_from_slice(&px);
-        }
-    }
-    Icon::from_rgba(rgba, N as u32, N as u32).expect("valid icon")
+    Icon::from_rgba(crate::ICON_RGBA.to_vec(), crate::ICON_SIZE, crate::ICON_SIZE).expect("valid icon")
 }

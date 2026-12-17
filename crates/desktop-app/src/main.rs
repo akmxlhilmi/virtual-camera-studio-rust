@@ -21,10 +21,15 @@ use video_engine::{
     ActivationMode, CameraState, EndMode, Engine, EngineCommand, Fit, MODES, TransitionKind, VideoScene, lock,
 };
 
+/// App icon as raw 64x64 RGBA (from assets/icon.ico's source), for the window and the tray.
+const ICON_RGBA: &[u8] = include_bytes!("../../../assets/icon_64.rgba");
+const ICON_SIZE: u32 = 64;
+
 fn main() -> eframe::Result {
     tracing_subscriber::fmt::init();
+    let icon = egui::IconData { rgba: ICON_RGBA.to_vec(), width: ICON_SIZE, height: ICON_SIZE };
     let options = eframe::NativeOptions {
-        viewport: egui::ViewportBuilder::default().with_inner_size([1100.0, 860.0]),
+        viewport: egui::ViewportBuilder::default().with_inner_size([1100.0, 860.0]).with_icon(icon),
         ..Default::default()
     };
     eframe::run_native("Rust Virtual Camera Studio", options, Box::new(|cc| Ok(Box::new(App::new(cc)))))
@@ -119,6 +124,7 @@ impl App {
             ("Pause/resume", &p.hotkeys.pause, EngineCommand::TogglePause),
             ("Restart", &p.hotkeys.restart, EngineCommand::Restart),
             ("Start/stop camera", &p.hotkeys.camera, EngineCommand::ToggleCamera),
+            ("Reset camera", &p.hotkeys.reset_camera, EngineCommand::ResetCamera),
         ] {
             b.push(Binding { label: label.into(), keys: keys.clone(), cmd });
         }
@@ -147,6 +153,12 @@ impl App {
     }
 
     fn sync(&mut self) {
+        // A camera reset (button, tray or shortcut) changes the identity; keep it in the profile.
+        let identity = lock(&self.engine.status).camera_identity;
+        if identity != self.profile.camera.identity {
+            self.profile.camera.identity = identity;
+            self.scenes_dirty = true;
+        }
         if self.scenes_dirty {
             self.scenes_dirty = false;
             self.engine.send(EngineCommand::SetScenes(self.profile.scenes.clone(), self.profile.default_scene_id));
@@ -184,6 +196,7 @@ impl App {
 fn start_engine(profile: &Profile) -> Engine {
     let engine = Engine::start();
     engine.send(EngineCommand::SetOutputMode(profile.camera.mode()));
+    engine.send(EngineCommand::SetCameraIdentity(profile.camera.identity));
     engine.send(EngineCommand::SetScenes(profile.scenes.clone(), profile.default_scene_id));
     engine.send(EngineCommand::SetTransition(profile.transition));
     if let Some(id) = profile.default_scene_id {
@@ -334,7 +347,14 @@ impl eframe::App for App {
                     if ui.add_enabled(running, egui::Button::new("Stop Camera")).clicked() {
                         self.engine.send(EngineCommand::StopCamera);
                     }
-                    ui.label(format!("'{}'", video_engine::CAMERA_NAME));
+                    if ui
+                        .button("Reset camera")
+                        .on_hover_text("Restarts under a new device name; the next app you open sees a different camera")
+                        .clicked()
+                    {
+                        self.engine.send(EngineCommand::ResetCamera);
+                    }
+                    ui.label(format!("'{}'", status.camera_name));
                     let current = self.profile.camera.mode();
                     let label = |m: video_engine::Mode| format!("{}p{}", m.height, m.fps);
                     egui::ComboBox::from_id_salt("mode").selected_text(label(current)).show_ui(ui, |ui| {
@@ -460,6 +480,7 @@ impl eframe::App for App {
                         ("Pause / resume", &mut keys.pause),
                         ("Restart video", &mut keys.restart),
                         ("Start / stop camera", &mut keys.camera),
+                        ("Reset camera", &mut keys.reset_camera),
                     ] {
                         ui.label(label);
                         // Grid cells ignore desired_width; size explicitly.
